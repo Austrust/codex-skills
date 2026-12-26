@@ -44,5 +44,5 @@ def register_commands(sub, make_client, output, load_spec):
 
     def run(args):
         from planka_pro import execute
-        output(execute(make_client(), load_spec(args), dry_run=args.dry_run))
+        output(execute(make_client(dry_run=args.dry_run), load_spec(args), dry_run=args.dry_run))
     p.set_defaults(func=run)

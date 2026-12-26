@@ -22,6 +22,24 @@ class GranularityIdentityTests(unittest.TestCase):
         result = apply_plan(self.client, plan)
         self.assertTrue(result['ok'], result)
 
+    def test_preview_then_replay_completed_goal_with_steps(self):
+        goal = task('记录实验结果', 'done')
+        goal['steps'] = ['复核原始数据', '保存图片']
+        plan = self.compile({'tasks': [goal], 'operationId': 'closeout-preview'})
+        original = deepcopy(plan)
+        preview = apply_plan(self.client, plan, dry_run=True)
+        self.assertTrue(preview['ok'], preview)
+        self.assertEqual(self.client.writes, [])
+        self.assertEqual(plan, original)
+        self.assertEqual(preview['steps'][-1]['result']['dependsOnCreateStep'], 0)
+        self.apply(plan)
+        self.apply(plan)
+        self.assertEqual(len(self.client.cards), 1)
+        self.assertEqual(len(self.client.comments), 1)
+        self.assertEqual(len(self.client.tasks), 3)
+        self.assertEqual([item['name'] for item in self.client.tasks if item.get('isCompleted')],
+                         goal['acceptanceCriteria'])
+
     def test_one_goal_multiple_outputs_remains_one_card(self):
         t = task('完成三工况分析与选图结论', 'todo')
         t.update(artifacts=['data.csv', 'figure.png', 'decision.md'],

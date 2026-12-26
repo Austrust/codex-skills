@@ -169,6 +169,80 @@ class CompilePlanTests(unittest.TestCase):
         with self.assertRaisesRegex(ValidationError, "multiple exact-title"):
             compile_plan(CONFIG, summary, snapshot)
 
+    def test_foreign_sources_are_not_board_work_items(self):
+        summary = {"tasks": [task("Build API", "todo")]}
+        key = compile_plan(CONFIG, summary, board())["operations"][0]["workItemKey"]
+        foreign = {"id": "other", "boardId": "board-2", "listId": "list-1",
+                   "name": "Build API", "description": f"[kanban-item:{key}]"}
+        snapshot = board([foreign, dict(foreign, id="policy", name="[kanban-policy:v1] foreign"),
+                          {"id": "local", "name": "Build API", "listId": "list-0"}])
+        snapshot["included"]["lists"].append({"id": "other-list", "boardId": "board-2", "name": "待办"})
+        result = compile_plan(CONFIG, summary, snapshot)
+        self.assertEqual(result["operations"][0]["cardId"], "local")
+        self.assertEqual(result["metadata"]["flow"]["wipBefore"], 0)
+        summary["tasks"][0]["cardId"] = "other"
+        with self.assertRaisesRegex(ValidationError, "cardId"):
+            compile_plan(CONFIG, summary, snapshot)
+        with self.assertRaisesRegex(ValidationError, "cardId"):
+            compile_plan(CONFIG, summary)
+        with self.assertRaisesRegex(ValidationError, "listId"):
+            compile_plan(CONFIG, summary, board([{"id": "other", "name": "Build API", "listId": "foreign-list"}]))
+
+    def test_card_scope_needs_a_board_identifier(self):
+        summary = {"tasks": [task("Build API", "todo")]}
+        card = {"id": "c", "name": "Build API"}
+        snapshot = board([card])
+        snapshot.pop("item")
+        with self.assertRaisesRegex(ValidationError, "boardId"):
+            compile_plan(CONFIG, summary, snapshot)
+        card["boardId"] = CONFIG["boardId"]
+        self.assertEqual(compile_plan(CONFIG, summary, snapshot)["operations"][0]["cardId"], "c")
+
+    def test_linked_placements_cannot_be_updated_or_treated_as_done(self):
+        value = task("Build API", "todo")
+        key = compile_plan(CONFIG, {"tasks": [value]}, board())["operations"][0]["workItemKey"]
+        link = {"id": "link", "linkedCardId": "source", "name": "Build API", "listId": "list-4"}
+        for candidate, card in ((value, link), (dict(value, cardId="link"), dict(link, name="Renamed")),
+                                (value, dict(link, name="Renamed", description=f"[kanban-item:{key}]"))):
+            with self.subTest(card=card), self.assertRaisesRegex(ValidationError, "linked card"):
+                compile_plan(CONFIG, {"tasks": [candidate]}, board([card]))
+        dependent = dict(task("Release", "todo"), dependencies=["link"])
+        with self.assertRaisesRegex(ValidationError, "dependency"):
+            compile_plan(CONFIG, {"tasks": [dependent]}, board([link]))
+        local = {"id": "local", "name": "Build API", "listId": "list-0"}
+        plan = compile_plan(CONFIG, {"tasks": [value]}, board([link, local]))
+        self.assertEqual(plan["operations"][0]["cardId"], "local")
+        plan = compile_plan(CONFIG, {"tasks": []}, board([dict(link, listId="list-1")]))
+        self.assertEqual(plan["metadata"]["flow"]["wipBefore"], 1)
+
+    def test_conflicting_work_item_key_blocks_title_fallback(self):
+        summary = {"workspaceMarkers": ["/work/paper"], "tasks": [task("Build API", "todo")]}
+        for name in ("Build API", "build-api"):
+            card = {"id": "c", "name": name, "description": "Workspace: /work/paper\n[kanban-item:other]"}
+            with self.subTest(name=name), self.assertRaisesRegex(ValidationError, "different workItemKey"):
+                compile_plan(CONFIG, summary, board([card]))
+        summary["tasks"][0]["cardId"] = "c"
+        with self.assertRaisesRegex(ValidationError, "different workItemKey"):
+            compile_plan(CONFIG, summary, board([card]))
+
+    def test_normalized_title_needs_a_whole_workspace_marker(self):
+        summary = {"workspaceMarkers": ["/work/paper"], "tasks": [task("Build API", "todo")]}
+        for path in ("/work/paper-old", "/work/paper/sub", "/archive/work/paper", "C:/work/paper", "/work/paper.md"):
+            card = {"id": "c", "name": "build-api", "description": f"Workspace: `{path}`"}
+            with self.subTest(path=path):
+                plan = compile_plan(CONFIG, summary, board([card]))
+                self.assertTrue(plan["metadata"]["taskMatches"][0]["willCreate"])
+
+    def test_exact_title_with_conflicting_workspace_requires_review(self):
+        summary = {"workspaceMarkers": ["/work/paper"], "tasks": [task("Build API", "todo")]}
+        for declaration in ("Workspace: `/work/paper-old`", "工作区：/work/paper-old\nSee also /work/paper",
+                            'Workspace: "/work/paper old"'):
+            card = {"id": "c", "name": "Build API", "description": declaration}
+            with self.subTest(declaration=declaration), self.assertRaisesRegex(ValidationError, "different workspace"):
+                compile_plan(CONFIG, summary, board([card]))
+        card["description"] = "Workspace: `/work/paper`"
+        self.assertEqual(compile_plan(CONFIG, summary, board([card]))["operations"][0]["cardId"], "c")
+
     def test_missing_state_and_invalid_status_are_rejected(self):
         bad_config = {**CONFIG, "lists": {key: value for key, value in CONFIG["lists"].items() if key != "review"}}
         summary = {

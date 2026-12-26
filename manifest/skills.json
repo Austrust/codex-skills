@@ -272,7 +272,7 @@
       "storage": "submodule",
       "repository": "https://github.com/Austrust/homebox-cli.git",
       "branch": "main",
-      "pinned_commit": "26b5acf97373a45c8a0516df43275c7a6843cf74",
+      "pinned_commit": "ab476a004a85a51255de890d8e9ae512f2ec408d",
       "submodule_path": "repos/homebox-cli"
     }
   ],

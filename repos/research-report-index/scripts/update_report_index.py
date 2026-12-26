@@ -1,15 +1,19 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
-from urllib.parse import quote
 import re
+import stat
 import sys
+import tempfile
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
+from urllib.parse import quote
 
 
 DEFAULT_CONFIG: dict[str, Any] = {
@@ -62,9 +66,89 @@ def read_text(path: Path) -> str:
     return path.read_text(encoding="utf-8", errors="replace")
 
 
-def write_text(path: Path, text: str) -> None:
+def project_path(root: Path, value: str) -> Path:
+    path = root / value
+    resolved = path.resolve()
+    if not resolved.is_relative_to(root):
+        raise ValueError(f"Path must stay inside the project: {value}")
+    return resolved
+
+
+def output_path(root: Path, value: str) -> Path:
+    path = project_path(root, value)
+    if (root / value).is_symlink() or (path.exists() and not path.is_file()):
+        raise ValueError(f"Choose a regular file as the destination: {value}")
+    return path
+
+
+def existing_bytes(path: Path) -> bytes | None:
+    try:
+        return path.read_bytes()
+    except FileNotFoundError:
+        return None
+
+
+def check_unchanged(path: Path, expected: bytes | None) -> None:
+    if existing_bytes(path) != expected:
+        raise ValueError(f"File changed during generation. Review and retry: {path}")
+
+
+def updated_log(previous: bytes | None, entry: str) -> bytes:
+    header = "# Project Updates\n\n> 按需追加的报告索引更新记录。".encode("utf-8")
+    if previous is None:
+        return header + entry.encode("utf-8")
+    normalized = previous.removeprefix(b"\xef\xbb\xbf").replace(b"\r\n", b"\n")
+    if normalized != header and not normalized.startswith(header + b"\n"):
+        raise ValueError("Unrecognized update log. Choose a separate updates_path or omit --update-summary.")
+    newline = b"\r\n" if b"\r\n" in previous else b"\n"
+    addition = entry.removeprefix("\n") if previous.endswith(b"\n") else entry
+    return previous + addition.encode("utf-8").replace(b"\n", newline)
+
+
+@contextmanager
+def staged_file(path: Path, data: bytes) -> Iterator[Path]:
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(text, encoding="utf-8")
+    handle = tempfile.NamedTemporaryFile(dir=path.parent, prefix=f".{path.name}.", delete=False)
+    temp = Path(handle.name)
+    try:
+        with handle:
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+        if path.exists():
+            temp.chmod(stat.S_IMODE(path.stat().st_mode))
+        yield temp
+    finally:
+        temp.unlink(missing_ok=True)
+
+
+def save_outputs(index: Path, original: bytes | None, text: str, log: Path | None, entry: str) -> None:
+    if log is not None:
+        previous = existing_bytes(log)
+        updated = updated_log(previous, entry)
+    # Commit the index last so even a failed optional log write leaves it intact.
+    with staged_file(index, text.encode("utf-8")) as staged_index:
+        if log is None:
+            check_unchanged(index, original)
+            os.replace(staged_index, index)
+            return
+
+        with staged_file(log, updated) as staged_log:
+            check_unchanged(index, original)
+            check_unchanged(log, previous)
+            os.replace(staged_log, log)
+            try:
+                check_unchanged(index, original)
+                os.replace(staged_index, index)
+            except BaseException:
+                if previous is None:
+                    check_unchanged(log, updated)
+                    log.unlink()
+                else:
+                    with staged_file(log, previous) as backup:
+                        check_unchanged(log, updated)
+                        os.replace(backup, log)
+                raise
 
 
 def relpath(path: Path, root: Path) -> str:
@@ -86,14 +170,46 @@ def truncate(value: str, limit: int) -> str:
 def load_config(project_root: Path, config_path: Path | None) -> dict[str, Any]:
     config = dict(DEFAULT_CONFIG)
     path = config_path or project_root / "00_project" / "dashboard_config.json"
-    if path.exists():
-        loaded = json.loads(read_text(path))
+    if config_path is not None or path.exists() or path.is_symlink():
+        if not path.is_file():
+            raise ValueError(f"Config file missing or invalid. Check --config: {path}")
+        try:
+            loaded = json.loads(read_text(path))
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"Invalid JSON in {path}: {exc}") from exc
         if not isinstance(loaded, dict):
             raise ValueError(f"Config must be a JSON object: {path}")
+        if "task_roots" in loaded and not isinstance(loaded["task_roots"], list):
+            raise ValueError(f"task_roots must be a list of directories in {path}")
         config.update(loaded)
-    if config["task_roots"] is None:
-        config["task_roots"] = [name for name in ("10_tasks", "tasks") if (project_root / name).is_dir()]
     return config
+
+
+def validate_config(root: Path, config: dict[str, Any]) -> None:
+    if config["task_roots"] is None:
+        config["task_roots"] = [name for name in ("10_tasks", "tasks") if (root / name).is_dir()]
+    if not config["task_roots"]:
+        raise ValueError("No task roots identified. Pass --task-root or configure task_roots.")
+    for key in ("task_roots", "related_files"):
+        values = config[key]
+        if not isinstance(values, list) or any(not isinstance(v, str) or not v.strip() or "\x00" in v for v in values):
+            raise ValueError(f"{key} must be a list of non-empty paths.")
+    missing = [name for name in config["task_roots"] if not project_path(root, name).is_dir()]
+    if missing:
+        raise ValueError(f"Missing task directories: {missing}. Fix --task-root or task_roots and retry.")
+    for key in ("task_pattern", "run_dir_name", "report_file", "manifest_file", "index_path", "updates_path", "annotations_path"):
+        value = config[key]
+        if value is None and key in ("updates_path", "annotations_path"):
+            continue
+        if not isinstance(value, str) or not value.strip() or "\x00" in value:
+            raise ValueError(f"{key} must be a non-empty string.")
+    for key in ("max_topic_chars", "max_summary_chars"):
+        if type(config[key]) is not int or config[key] < 1:
+            raise ValueError(f"{key} must be a positive integer.")
+    for key in ("task_pattern", "run_dir_name", "report_file", "manifest_file"):
+        value = Path(config[key])
+        if value.anchor or ".." in value.parts or (key == "task_pattern" and not value.parts):
+            raise ValueError(f"{key} must stay relative to its containing directory.")
 
 
 def load_annotations(project_root: Path, config: dict[str, Any]) -> dict[str, dict[str, str]]:
@@ -267,9 +383,6 @@ def collect_project(project_root: Path, config: dict[str, Any], annotations: dic
     tasks: list[TaskEntry] = []
     for task_root_name in config["task_roots"]:
         task_root = project_root / task_root_name
-        if not task_root.exists():
-            continue
-
         for task_dir in sorted(task_root.glob(config["task_pattern"]), key=lambda p: p.name):
             if not task_dir.is_dir():
                 continue
@@ -383,26 +496,72 @@ def build_report_index(tasks: list[TaskEntry], config: dict[str, Any], now_text:
     return "\n".join(lines).rstrip() + "\n"
 
 
-def append_update_log(
-    project_root: Path,
+def index_footer(body: str) -> str:
+    digest = hashlib.sha256(body.encode("utf-8")).hexdigest()
+    return f"<!-- research-report-index sha256={digest} -->\n"
+
+
+def legacy_layout_matches(blocks: list[str], task_count: int, report_count: int) -> bool:
+    # Pre-checksum indexes used a fixed sequence of Markdown paragraphs.
+    tasks = reports = 0
+    pos = 0
+    while pos < len(blocks):
+        if not re.fullmatch(r"## .+", blocks[pos]) or pos + 2 >= len(blocks):
+            return False
+        if not re.fullmatch(r"主题：.*\n任务入口：\[.+\]\(.+\)", blocks[pos + 1]):
+            return False
+        tasks += 1
+        pos += 2
+        if blocks[pos] == "暂无 `REPORT.md` 报告。":
+            pos += 1
+            continue
+        if not blocks[pos].startswith("### "):
+            return False
+        while pos < len(blocks) and re.fullmatch(r"### .+", blocks[pos]):
+            if pos + 1 >= len(blocks) or not re.fullmatch(
+                r"主题：.*\n简要描述：.*\n(?:状态：.*\n)?报告链接：\[.+\]\(.+\)(?:\n相关链接：.+)?",
+                blocks[pos + 1],
+            ):
+                return False
+            reports += 1
+            pos += 2
+    return (tasks, reports) == (task_count, report_count)
+
+
+def previous_report_count(original: bytes, config: dict[str, Any]) -> int:
+    unsafe = ValueError(
+        "The destination looks hand-maintained, modified or unrecognized. "
+        "Edit it in place or choose a separate --index-path."
+    )
+    try:
+        text = original.decode("utf-8-sig").replace("\r\n", "\n")
+    except UnicodeDecodeError as exc:
+        raise unsafe from exc
+    body, marker, tail = text.rpartition("<!-- research-report-index ")
+    if marker:
+        if marker + tail != index_footer(body):
+            raise unsafe
+        text = body
+    blocks = text.removesuffix("\n").split("\n\n")
+    template = build_report_index([], config, "").removesuffix("\n").split("\n\n")
+    if blocks[:2] != template[:2] or blocks[3:6] != template[3:6]:
+        raise unsafe
+    counts = re.fullmatch(r"更新时间：.+\n扫描范围：.+\n任务包数量：(\d+)\n报告数量：(\d+)", blocks[2])
+    if not counts:
+        raise unsafe
+    tasks, reports = map(int, counts.groups())
+    if not marker and not legacy_layout_matches(blocks[6:], tasks, reports):
+        raise unsafe
+    return reports
+
+
+def build_update_entry(
     config: dict[str, Any],
     now_text: str,
     update_summary: str,
     changed_paths: list[str],
     tasks: list[TaskEntry],
-) -> None:
-    updates_path = project_root / config["updates_path"]
-    if updates_path.exists():
-        existing = read_text(updates_path).rstrip()
-    else:
-        existing = "\n".join(
-            [
-                "# Project Updates",
-                "",
-                "> 按需追加的报告索引更新记录。",
-            ]
-        )
-
+) -> str:
     report_count = sum(len(task.runs) for task in tasks)
     summary_lines = [line.strip("- ").strip() for line in update_summary.splitlines() if line.strip()]
     if not summary_lines:
@@ -433,45 +592,71 @@ def append_update_log(
         ]
     )
 
-    write_text(updates_path, existing + "\n".join(entry) + "\n")
+    return "\n".join(entry) + "\n"
 
 
 def parse_args(argv: list[str]) -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Refresh a task-based research report index.")
+    parser = argparse.ArgumentParser(description="Refresh a task-based research report index.", allow_abbrev=False)
     parser.add_argument("--project-root", default=".", help="Project root directory.")
     parser.add_argument("--config", default=None, help="Optional config JSON path.")
     parser.add_argument("--task-root", action="append", help="Parent containing task folders; repeatable.")
     parser.add_argument("--run-dir-name", help="Existing run-container name.")
     parser.add_argument("--report-file", help="Existing report filename.")
     parser.add_argument("--index-path", help="Project-relative generated index destination.")
+    parser.add_argument("--allow-report-drop", action="store_true", help="Accept an intentional decrease in report count, including zero.")
     parser.add_argument("--update-summary", default="", help="Human-readable summary for PROJECT_UPDATES.md.")
     parser.add_argument("--changed-path", action="append", default=[], help="Path affected by this agent turn. Can be repeated.")
     return parser.parse_args(argv)
 
 
-def main(argv: list[str]) -> int:
-    args = parse_args(argv)
+def refresh(args: argparse.Namespace) -> dict[str, Any]:
+    if not args.project_root.strip():
+        raise ValueError("Pass a non-empty --project-root.")
     project_root = Path(args.project_root).resolve()
-    config_path = Path(args.config).resolve() if args.config else None
+    if not project_root.is_dir():
+        raise ValueError(f"Invalid --project-root: {project_root}")
+    config_path = Path(args.config).resolve() if args.config is not None else None
     config = load_config(project_root, config_path)
     for key in ("run_dir_name", "report_file", "index_path"):
-        if getattr(args, key):
+        if getattr(args, key) is not None:
             config[key] = getattr(args, key)
     if args.task_root:
         config["task_roots"] = args.task_root
-    if not config["task_roots"]:
-        raise SystemExit("No task roots identified. Pass --task-root or configure task_roots; no files written.")
+    validate_config(project_root, config)
+    index = output_path(project_root, config["index_path"])
+    config["index_path"] = relpath(index, project_root)
+    log = None
+    if args.update_summary and config["updates_path"]:
+        log = output_path(project_root, config["updates_path"])
+        if log == index or (index.exists() and log.exists() and log.samefile(index)):
+            raise ValueError("index_path and updates_path must be different files.")
+    original = existing_bytes(index)
+    previous = previous_report_count(original, config) if original is not None else 0
     annotations = load_annotations(project_root, config)
     tasks = collect_project(project_root, config, annotations)
+    if any((project_root / run.report_rel_path) in (index, log) for task in tasks for run in task.runs):
+        raise ValueError("Choose an index_path and updates_path separate from source reports.")
+    report_count = sum(len(task.runs) for task in tasks)
+    if report_count < previous and not args.allow_report_drop:
+        raise ValueError(
+            f"Report count decreased from {previous} to {report_count}. Check the roots, pattern and report filename. "
+            "If intentional, rerun with --allow-report-drop."
+        )
 
     now_text = datetime.now().astimezone().strftime("%Y-%m-%d %H:%M:%S %z")
     index_text = build_report_index(tasks, config, now_text)
-    write_text(project_root / config["index_path"], index_text)
-    if args.update_summary and config.get("updates_path"):
-        append_update_log(project_root, config, now_text, args.update_summary, args.changed_path, tasks)
+    entry = build_update_entry(config, now_text, args.update_summary, args.changed_path, tasks) if log else ""
+    save_outputs(index, original, index_text + index_footer(index_text), log, entry)
+    return {"tasks": len(tasks), "reports": report_count, "index_path": config["index_path"]}
 
-    report_count = sum(len(task.runs) for task in tasks)
-    print(json.dumps({"tasks": len(tasks), "reports": report_count, "index_path": config["index_path"]}, ensure_ascii=False))
+
+def main(argv: list[str]) -> int:
+    args = parse_args(argv)
+    try:
+        result = refresh(args)
+    except (OSError, ValueError, RuntimeError) as exc:
+        raise SystemExit(f"Index not replaced. Original content preserved. {exc}") from exc
+    print(json.dumps(result, ensure_ascii=False))
     return 0
 
 

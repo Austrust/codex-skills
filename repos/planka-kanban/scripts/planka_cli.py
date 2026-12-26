@@ -31,7 +31,7 @@ def decode_jwt_subject(token: str | None) -> str | None:
         return None
 
 
-def make_client() -> PlankaClient:
+def make_client(*, dry_run=False) -> PlankaClient:
     base_url = env("PLANKA_BASE_URL", required=False) or env("PLANK_USER_BASE_URL", required=False)
     if not base_url:
         raise SystemExit("Missing PLANKA_BASE_URL (or PLANK_USER_BASE_URL)")
@@ -41,6 +41,9 @@ def make_client() -> PlankaClient:
         username = env("PLANKA_USERNAME")
         password = env("PLANKA_PASSWORD")
         client.login(username, password)
+    # Authentication may POST an access-token request. All preview traffic
+    # after login must be read-only, including multipart board creation.
+    client.read_only = dry_run
     return client
 
 
@@ -120,7 +123,45 @@ def summarize_error(exc):
     }
 
 
-def resolve_project_and_board(client: PlankaClient, spec: dict, dry_run: bool):
+def read_board_snapshot(client, board_id):
+    snapshot = client.request("GET", f"/api/boards/{urllib.parse.quote(board_id, safe='')}")
+    if (snapshot.get("item") or {}).get("id", board_id) != board_id:
+        raise SystemExit("Board response does not match requested boardId")
+    # Pro may include canonical cards from other boards alongside local placements.
+    included = dict(snapshot.get("included", {}))
+    for key in ("cards", "lists"):
+        included[key] = [item for item in included.get(key, []) if item.get("boardId", board_id) == board_id]
+    return {**snapshot, "included": included}
+
+
+def reject_linked_card(card):
+    if card.get("linkedCardId"):
+        raise SystemExit("Linked placement: resolve canonical source and intended scope before writing")
+
+
+def check_card_scope(card, card_id, board_id):
+    if card.get("id") != card_id:
+        raise SystemExit("Card response does not match requested cardId")
+    reject_linked_card(card)
+    live_board = require_string(card, "boardId")
+    if board_id is not None and live_board != board_id:
+        raise SystemExit(f"Card {card_id} boardId {live_board} does not match target boardId {board_id}")
+
+
+def read_card_snapshot(client, card_id, board_id):
+    snapshot = client.request("GET", f"/api/cards/{urllib.parse.quote(card_id, safe='')}")
+    check_card_scope(snapshot["item"], card_id, board_id)
+    return snapshot
+
+
+def check_work_item_key(card, key):
+    if key:
+        old_keys = re.findall(r'\[kanban-item:([^\]]+)\]', card.get('description') or '')
+        if old_keys and key not in old_keys:
+            raise SystemExit('Card belongs to a different workItemKey; resolve identity before writing')
+
+
+def resolve_project_and_board(client: PlankaClient, spec: dict, dry_run: bool, *, allow_create=False):
     projects_payload = client.request("GET", "/api/projects")
     projects = projects_payload.get("items", [])
     boards = projects_payload.get("included", {}).get("boards", [])
@@ -129,7 +170,8 @@ def resolve_project_and_board(client: PlankaClient, spec: dict, dry_run: bool):
     project_name = optional_string(spec, "project")
     board_id = optional_string(spec, "boardId")
     board_name = optional_string(spec, "board")
-    create_board_if_missing = bool(spec.get("createBoardIfMissing", False))
+    create_board_if_missing = (allow_create and spec.get("createBoardIfMissing") is True
+                               and not board_id and not spec.get("cardId") and not spec.get("listId"))
 
     project = None
     if project_id:
@@ -145,6 +187,10 @@ def resolve_project_and_board(client: PlankaClient, spec: dict, dry_run: bool):
 
     if board_id:
         board = find_exact(boards, "id", board_id)
+        if board and board_name and board.get("name") != board_name:
+            raise SystemExit("Board name does not match boardId")
+        if board and project and board.get("projectId") != project["id"]:
+            raise SystemExit("Board does not belong to the requested project")
     elif board_name:
         candidates = boards
         if project:
@@ -197,7 +243,7 @@ def resolve_project_and_board(client: PlankaClient, spec: dict, dry_run: bool):
     return project, board, created_board, planned_board_create
 
 
-def resolve_or_plan_list(client: PlankaClient, board_id: str, spec: dict, dry_run: bool):
+def resolve_or_plan_list(client, board_id, spec, dry_run, snapshot):
     list_id = optional_string(spec, "listId")
     list_name = optional_string(spec, "list") or "To Do"
     if board_id is None and dry_run:
@@ -208,7 +254,6 @@ def resolve_or_plan_list(client: PlankaClient, board_id: str, spec: dict, dry_ru
             "position": spec.get("listPosition", 65536),
         }, True
 
-    snapshot = client.request("GET", f"/api/boards/{urllib.parse.quote(board_id)}")
     lists = snapshot.get("included", {}).get("lists", [])
     active_lists = [item for item in lists if item.get("type") == "active"]
 
@@ -273,7 +318,7 @@ def source_list_from_spec(snapshot: dict, spec: dict):
 
 def find_cards_by_title(snapshot, board_id: str, title: str):
     cards = snapshot.get("included", {}).get("cards", [])
-    return [card for card in cards if card.get("boardId") == board_id and card.get("name") == title]
+    return [card for card in cards if card.get("boardId", board_id) == board_id and card.get("name") == title]
 
 
 def find_existing_card(snapshot, board_id: str, list_id: str | None, title: str, allow_board_fallback: bool = False):
@@ -296,30 +341,47 @@ def find_existing_card(snapshot, board_id: str, list_id: str | None, title: str,
     return None
 
 
-def resolve_card_reference(client: PlankaClient, spec: dict):
+def resolve_card_reference(client: PlankaClient, spec: dict, dry_run: bool = False, *, pending=None):
+    """Resolve an existing, independent card without creating boards or lists."""
     card_id = optional_string(spec, "cardId")
+    board_id = optional_string(spec, "boardId")
     if card_id:
-        card_payload = client.request("GET", f"/api/cards/{urllib.parse.quote(card_id)}")
-        card = card_payload["item"]
-        board_id = card.get("boardId") or optional_string(spec, "boardId")
-        if not board_id:
-            raise SystemExit("Card payload does not include boardId; provide boardId")
-        board_payload = client.request("GET", f"/api/boards/{urllib.parse.quote(board_id)}")
-        board = board_payload.get("item") if isinstance(board_payload.get("item"), dict) else None
-        if not board:
-            board = {"id": board_id, "name": None}
-        return None, board, board_payload, card
+        card_payload = read_card_snapshot(client, card_id, board_id)
+        board_id = card_payload["item"]["boardId"]
+        if any(spec.get(key) for key in ("board", "project", "projectId")):
+            resolve_project_and_board(client, {**spec, "boardId": board_id}, dry_run)
+        snapshot = read_board_snapshot(client, board_id)
+        board = {"id": board_id, "name": (snapshot.get("item") or {}).get("name")}
+        if spec.get("workItemKey"):
+            candidate, _ = resolve_publish_card(snapshot, board_id, spec)
+        else:
+            candidate = find_exact(snapshot["included"]["cards"], "id", card_id)
+        if candidate:
+            reject_linked_card(candidate)
+        # A card can move between discovery and the board lookup.
+        card_payload = read_card_snapshot(client, card_id, board_id)
+        check_work_item_key(card_payload["item"], spec.get("workItemKey"))
+        return board, snapshot, card_payload
 
     title = require_string(spec, "title")
-    project, board, _created_board, _planned_board_create = resolve_project_and_board(client, spec, dry_run=False)
-    snapshot = client.request("GET", f"/api/boards/{urllib.parse.quote(board['id'])}")
+    _, board, _, _ = resolve_project_and_board(client, spec, dry_run)
+    snapshot = read_board_snapshot(client, board["id"])
     source_list = source_list_from_spec(snapshot, spec)
     if spec.get('workItemKey'):
         card, _ = resolve_publish_card(snapshot, board['id'], spec)
+        if dry_run and pending:
+            if card:
+                raise SystemExit("Card appeared during preview; refresh and recompile")
+            if source_list and source_list["id"] != pending["listId"]:
+                raise SystemExit("Planned card is outside the source list")
+            item = {"id": None, "name": pending["title"], "boardId": board["id"], "listId": pending["listId"]}
+            tasks = [{"name": name} for _, name in pending["tasks"]]
+            return board, snapshot, {"item": item, "included": {"tasks": tasks}}
         if not card:
             raise SystemExit('Work item not found; refusing to complete a missing card')
-        return project, board, snapshot, card
-    candidates = find_cards_by_title(snapshot, board["id"], title)
+        candidates = [card]
+    else:
+        candidates = find_cards_by_title(snapshot, board["id"], title)
     if source_list:
         candidates = [card for card in candidates if card.get("listId") == source_list["id"]]
     if len(candidates) == 0:
@@ -328,7 +390,13 @@ def resolve_card_reference(client: PlankaClient, spec: dict):
     if len(candidates) > 1:
         ids = ", ".join(card["id"] for card in candidates)
         raise SystemExit(f"Multiple cards match title {title!r}; matching ids: {ids}")
-    return project, board, snapshot, candidates[0]
+    candidate = candidates[0]
+    reject_linked_card(candidate)
+    card_payload = read_card_snapshot(client, candidate["id"], board["id"])
+    check_work_item_key(card_payload["item"], spec.get("workItemKey"))
+    if source_list and card_payload["item"].get("listId") != source_list["id"]:
+        raise SystemExit("Card has left the source list; refresh and preview again")
+    return board, snapshot, card_payload
 
 
 def list_name_for_card(snapshot: dict, card: dict):
@@ -366,28 +434,23 @@ def resolve_publish_card(snapshot, board_id, spec):
             raise SystemExit('cardId must identify one card on the target board; refusing to create')
         if keyed and keyed[0]['id'] != explicit:
             raise SystemExit('cardId conflicts with workItemKey')
-        return matched[0], marker
-    if keyed:
+    elif keyed:
         return keyed[0], marker
-    matched = [c for c in cards if c.get('name') == spec['title']]
+    else:
+        matched = [c for c in cards if c.get('name') == spec['title']]
     if len(matched) > 1:
         raise SystemExit('Multiple cards match title; supply cardId')
-    if matched and marker:
-        old_keys = re.findall(r'\[kanban-item:([^\]]+)\]', matched[0].get('description') or '')
-        if old_keys and key not in old_keys:
-            raise SystemExit('Title belongs to a different workItemKey; resolve identity before writing')
+    if matched:
+        check_work_item_key(matched[0], key)
     return (matched[0] if matched else None), marker
 
 
-def summarize_card(client: PlankaClient, card_id: str, include_comments: bool = False):
-    card_payload = client.request("GET", f"/api/cards/{urllib.parse.quote(card_id)}")
+def summarize_card(client: PlankaClient, card_id: str, board_id: str, include_comments: bool = False):
+    card_payload = read_card_snapshot(client, card_id, board_id)
     card = card_payload["item"]
     tasks = card_payload.get("included", {}).get("tasks", [])
-    board_id = card.get("boardId")
-    list_name = None
-    if board_id:
-        snapshot = client.request("GET", f"/api/boards/{urllib.parse.quote(board_id)}")
-        list_name = list_name_for_card(snapshot, card)
+    snapshot = read_board_snapshot(client, board_id)
+    list_name = list_name_for_card(snapshot, card)
     result = {
         "id": card["id"],
         "name": card.get("name"),
@@ -541,8 +604,6 @@ def ensure_project_managers(client: PlankaClient, spec: dict):
 
 def publish_card(client: PlankaClient, spec: dict, dry_run: bool = False, update_existing: bool = True):
     validate_publish_spec(spec)
-    project, board, created_board, planned_board_create = resolve_project_and_board(client, spec, dry_run)
-    target_list, would_create_list = resolve_or_plan_list(client, board["id"], spec, dry_run)
     title = require_string(spec, "title")
     description = optional_string(spec, "description")
     due_date = optional_string(spec, "dueDate")
@@ -551,17 +612,21 @@ def publish_card(client: PlankaClient, spec: dict, dry_run: bool = False, update
     task_list_name = optional_string(spec, "taskList") or "Tasks"
     move_existing_to_target = bool(spec.get("moveExistingToTargetList", False))
 
-    snapshot = {"included": {"cards": []}} if board.get("id") is None else client.request(
-        "GET",
-        f"/api/boards/{urllib.parse.quote(board['id'])}",
-    )
+    project, board, created_board, planned_board_create = resolve_project_and_board(
+        client, spec, dry_run, allow_create=True)
+    snapshot = {"included": {"cards": []}} if planned_board_create else read_board_snapshot(client, board["id"])
+    existing_card, identity_marker = resolve_publish_card(snapshot, board["id"], spec)
+    if existing_card:
+        reject_linked_card(existing_card)
+        existing_card = read_card_snapshot(client, existing_card["id"], board["id"])["item"]
+        check_work_item_key(existing_card, spec.get("workItemKey"))
+    # Check the card before creating a missing list, even on a live publish.
+    preview_list = dry_run or (existing_card is not None and not move_existing_to_target)
+    target_list, would_create_list = resolve_or_plan_list(client, board["id"], spec, preview_list, snapshot)
     same_title_cards = find_cards_by_title(snapshot, board["id"], title)
     same_title_elsewhere = [
         card for card in same_title_cards if target_list.get("id") and card.get("listId") != target_list.get("id")
     ]
-    existing_card, identity_marker = resolve_publish_card(snapshot, board['id'], spec)
-    if existing_card and existing_card.get('linkedCardId'):
-        raise SystemExit('Linked placement: resolve canonical source and intended scope before publishing')
     if existing_card and target_list.get('id') != existing_card.get('listId') and not move_existing_to_target:
         raise SystemExit('Existing card is outside the target list; authorize its move or keep its current list')
     if identity_marker:
@@ -632,6 +697,7 @@ def publish_card(client: PlankaClient, spec: dict, dry_run: bool = False, update
             card = client.request("PATCH", f"/api/cards/{urllib.parse.quote(card['id'])}", update_payload)[
                 "item"
             ]
+            check_card_scope(card, existing_card["id"], board["id"])
             updated_card = True
         if target_list.get("id") and card.get("listId") != target_list["id"]:
             if not move_existing_to_target:
@@ -663,7 +729,8 @@ def publish_card(client: PlankaClient, spec: dict, dry_run: bool = False, update
         )["item"]
         created_card = True
 
-    card_snapshot = client.request("GET", f"/api/cards/{urllib.parse.quote(card['id'])}")
+    card_id = existing_card["id"] if existing_card else card["id"]
+    card_snapshot = read_card_snapshot(client, card_id, board["id"])
     task_lists = card_snapshot.get("included", {}).get("taskLists", [])
     task_list = find_exact(task_lists, "name", task_list_name)
     created_task_list = False
@@ -682,7 +749,7 @@ def publish_card(client: PlankaClient, spec: dict, dry_run: bool = False, update
 
     created_tasks = []
     if tasks:
-        card_snapshot = client.request("GET", f"/api/cards/{urllib.parse.quote(card['id'])}")
+        card_snapshot = read_card_snapshot(client, card_id, board["id"])
         existing_tasks = [
             task
             for task in card_snapshot.get("included", {}).get("tasks", [])
@@ -706,7 +773,7 @@ def publish_card(client: PlankaClient, spec: dict, dry_run: bool = False, update
             created_tasks.append(task)
             existing_names.add(task_name)
 
-    final_card = client.request("GET", f"/api/cards/{urllib.parse.quote(card['id'])}")
+    final_card = read_card_snapshot(client, card_id, board["id"])
     final_task_lists = final_card.get("included", {}).get("taskLists", [])
     final_tasks = final_card.get("included", {}).get("tasks", [])
     final_task_list = find_exact(final_task_lists, "name", task_list_name) if tasks else None
@@ -783,7 +850,8 @@ def comment_card(client: PlankaClient, spec: dict, dry_run: bool = False):
     text = optional_string(spec, "comment") or optional_string(spec, "text")
     if text is None or not text.strip():
         raise SystemExit("Missing comment text")
-    _project, board, snapshot, card = resolve_card_reference(client, spec)
+    board, snapshot, card_payload = resolve_card_reference(client, spec, dry_run)
+    card = card_payload["item"]
     mode = optional_string(spec, "commentMode") or "append-once"
     if mode not in {"append-once", "always"}:
         raise SystemExit("commentMode must be append-once or always")
@@ -820,7 +888,7 @@ def comment_card(client: PlankaClient, spec: dict, dry_run: bool = False):
         "ok": True,
         "action": "comment",
         "board": {"id": board.get("id"), "name": board.get("name")},
-        "card": summarize_card(client, card["id"], include_comments=True),
+        "card": summarize_card(client, card["id"], board["id"], include_comments=True),
         "comment": {
             "created": created_comment is not None,
             "skippedBecauseExists": created_comment is None and already_exists,
@@ -829,12 +897,10 @@ def comment_card(client: PlankaClient, spec: dict, dry_run: bool = False):
     }
 
 
-def complete_card(client: PlankaClient, spec: dict, dry_run: bool = False):
-    _project, board, snapshot, card = resolve_card_reference(client, spec)
-    card_snapshot = client.request("GET", f"/api/cards/{urllib.parse.quote(card['id'])}")
+def complete_card(client: PlankaClient, spec: dict, dry_run: bool = False, *, pending=None):
+    board, snapshot, card_snapshot = resolve_card_reference(client, spec, dry_run, pending=pending)
     card = card_snapshot["item"]
-    if card.get('linkedCardId'):
-        raise SystemExit('Linked placement: resolve canonical source and intended scope before completion')
+    card_id = card["id"]
     tasks = card_snapshot.get("included", {}).get("tasks", [])
     target_list = resolve_move_target_list(snapshot, spec)
     tasks_to_complete = requested_tasks_to_complete(spec, tasks)
@@ -868,7 +934,7 @@ def complete_card(client: PlankaClient, spec: dict, dry_run: bool = False):
             }
         )
     if comment_text:
-        comments = comments_for_card(client, card["id"])
+        comments = [] if dry_run and pending else comments_for_card(client, card["id"])
         actions.append(
             {
                 "action": "comment",
@@ -881,6 +947,7 @@ def complete_card(client: PlankaClient, spec: dict, dry_run: bool = False):
         return {
             "dryRun": True,
             "action": "complete-card",
+            **({"dependsOnCreateStep": pending["index"]} if pending else {}),
             "board": {"id": board.get("id"), "name": board.get("name")},
             "card": {
                 "id": card["id"],
@@ -917,16 +984,18 @@ def complete_card(client: PlankaClient, spec: dict, dry_run: bool = False):
                 "position": spec.get("position", max_position(list_cards) + 65536),
             },
         )["item"]
+        check_card_scope(card, card_id, board["id"])
         moved = True
 
     comment_result = None
     if comment_text:
         comment_spec = dict(spec)
-        comment_spec["cardId"] = card["id"]
+        comment_spec["cardId"] = card_id
+        comment_spec["boardId"] = board["id"]
         comment_spec["comment"] = comment_text
         comment_result = comment_card(client, comment_spec, dry_run=False)["comment"]
 
-    final_card_payload = client.request("GET", f"/api/cards/{urllib.parse.quote(card['id'])}")
+    final_card_payload = read_card_snapshot(client, card_id, board["id"])
     final_card = final_card_payload["item"]
     final_tasks = final_card_payload.get("included", {}).get("tasks", [])
     final_task_by_id = {task["id"]: task for task in final_tasks}
@@ -944,7 +1013,7 @@ def complete_card(client: PlankaClient, spec: dict, dry_run: bool = False):
         "ok": True,
         "action": "complete-card",
         "board": {"id": board.get("id"), "name": board.get("name")},
-        "card": summarize_card(client, card["id"], include_comments=bool(comment_text)),
+        "card": summarize_card(client, card_id, board["id"], include_comments=bool(comment_text)),
         "moved": moved,
         "completedTaskCount": len(changed_tasks),
         "requestedTaskCount": len(tasks_to_complete),
@@ -952,16 +1021,58 @@ def complete_card(client: PlankaClient, spec: dict, dry_run: bool = False):
     }
 
 
+def remember_planned_publish(planned, key, operation, result, index):
+    """Track only new cards with a stable key on an already resolved board."""
+    if not key[0] or not key[1] or result["existingCardId"] is not None:
+        return
+    list_id = result["list"]["id"]
+    if key in planned:
+        prior = planned[key]
+        if prior["listId"] != list_id and not operation.get("moveExistingToTargetList"):
+            raise SystemExit("Planned card is outside the target list")
+        prior["listId"] = list_id
+        result["dependsOnCreateStep"] = prior["index"]
+        for action in result["plannedActions"]:
+            if action["action"] == "create-card":
+                action["action"] = "reuse-card" if operation.get("noUpdateExisting") else "update-card"
+    else:
+        planned[key] = {"index": index, "title": operation["title"], "listId": list_id, "tasks": set()}
+    # Repeating a name in one checklist is idempotent. The same name across
+    # different checklists remains ambiguous for evidence-based completion.
+    for name in ensure_list_of_strings(operation, "tasks"):
+        planned[key]["tasks"].add((operation.get("taskList") or "Tasks", name))
+
+
+def plan_failure(dry_run, results, index, action, exc):
+    return {
+        "ok": False,
+        "dryRun": dry_run,
+        "completedSteps": results,
+        "failedStep": {"index": index, "action": action, "error": summarize_error(exc)},
+    }
+
+
 def apply_plan(client: PlankaClient, spec: dict, dry_run: bool = False):
+    if not isinstance(spec, dict):
+        raise SystemExit("Plan spec must be a JSON object")
     operations = spec.get("operations")
     if not isinstance(operations, list):
         raise SystemExit("Plan spec requires an operations array")
 
-    flow = spec.get("metadata", {}).get("flow", {})
+    metadata = spec.get("metadata", {})
+    if not isinstance(metadata, dict) or not isinstance(metadata.get("flow", {}), dict):
+        raise SystemExit("Plan metadata and flow must be objects")
+    board_id = require_string(metadata, "boardId") if "boardId" in metadata else None
+    if "boardId" in spec:
+        target = require_string(spec, "boardId")
+        if board_id and target != board_id:
+            raise SystemExit("Plan boardId conflicts with metadata.boardId")
+        board_id = target
+    flow = metadata.get("flow", {})
     expected_source = flow.get("policySource")
     if expected_source is not None:
-        board_id = spec["metadata"]["boardId"]
-        fresh = client.request("GET", f"/api/boards/{urllib.parse.quote(board_id)}")
+        board_id = require_string(metadata, "boardId")
+        fresh = read_board_snapshot(client, board_id)
         try:
             actual = read_board_policy(fresh)
         except PolicyError as exc:
@@ -970,20 +1081,53 @@ def apply_plan(client: PlankaClient, spec: dict, dry_run: bool = False):
             raise SystemExit("Shared WIP policy changed; refresh, recompile and preview again")
         if expected_source.get("kind") == "planka-card" and wip_count(fresh, expected_source) != flow["wipBefore"]:
             raise SystemExit("Live WIP changed; refresh, recompile and preview again")
-    results = []
+    # Reject conflicting destinations before the first write. Legacy plans may
+    # omit metadata, so bind them to their first explicit board or existing card.
     for index, operation in enumerate(operations):
         if not isinstance(operation, dict):
-            return {
-                "ok": False,
-                "dryRun": dry_run,
-                "completedSteps": results,
-                "failedStep": {
-                    "index": index,
-                    "error": {"type": "SystemExit", "message": "Each operation must be a JSON object"},
-                },
-            }
+            return plan_failure(dry_run, [], index, None, SystemExit("Each operation must be a JSON object"))
+        try:
+            if "boardId" in operation:
+                target = require_string(operation, "boardId")
+                if board_id and target != board_id:
+                    raise SystemExit("Operation boardId conflicts with plan boardId")
+                board_id = target
+        except SystemExit as exc:
+            return plan_failure(dry_run, [], index, operation.get("action"), exc)
+
+    if len(operations) > 1:
+        checked = set()
+        planned_board = None
+        for index, operation in enumerate(operations):
+            try:
+                card_id = optional_string(operation, "cardId")
+                if card_id and card_id not in checked:
+                    card = read_card_snapshot(client, card_id, board_id)["item"]
+                    board_id = card["boardId"]
+                    checked.add(card_id)
+                if operation.get("board"):
+                    scoped = {**operation, "boardId": board_id}
+                    _, board, _, _ = resolve_project_and_board(
+                        client, scoped, dry_run=True, allow_create=operation.get("action") == "publish-card")
+                    board_id = board["id"]
+                    if not board_id:
+                        destination = (board["projectId"], board["name"])
+                        if planned_board and planned_board != destination:
+                            raise SystemExit("Plan cannot create multiple boards")
+                        planned_board = destination
+                if planned_board and board_id:
+                    raise SystemExit("Plan cannot target both new and existing boards")
+            except (PlankaError, SystemExit, OSError) as exc:
+                return plan_failure(dry_run, [], index, operation.get("action"), exc)
+
+    results = []
+    planned = {}
+    for index, operation in enumerate(operations):
         try:
             action = require_string(operation, "action")
+            if board_id:
+                operation = {**operation, "boardId": board_id}
+            work_key = optional_string(operation, "workItemKey")
             if action == "publish-card":
                 result = publish_card(
                     client,
@@ -991,24 +1135,19 @@ def apply_plan(client: PlankaClient, spec: dict, dry_run: bool = False):
                     dry_run=dry_run,
                     update_existing=not bool(operation.get("noUpdateExisting", False)),
                 )
+                if dry_run:
+                    remember_planned_publish(planned, (result["board"]["id"], work_key), operation, result, index)
             elif action == "complete-card":
-                result = complete_card(client, operation, dry_run=dry_run)
+                pending = None if operation.get("cardId") else planned.get((board_id, work_key))
+                result = complete_card(client, operation, dry_run=dry_run, pending=pending)
             elif action == "comment":
                 result = comment_card(client, operation, dry_run=dry_run)
             else:
                 raise SystemExit(f"Unsupported plan operation: {action}")
+            board_id = board_id or result["board"]["id"]
             results.append({"index": index, "action": action, "result": result})
-        except (PlankaError, SystemExit) as exc:
-            return {
-                "ok": False,
-                "dryRun": dry_run,
-                "completedSteps": results,
-                "failedStep": {
-                    "index": index,
-                    "action": operation.get("action"),
-                    "error": summarize_error(exc),
-                },
-            }
+        except (PlankaError, SystemExit, OSError, ValueError, KeyError, TypeError) as exc:
+            return plan_failure(dry_run, results, index, operation.get("action"), exc)
 
     return {
         "ok": True,
@@ -1019,13 +1158,15 @@ def apply_plan(client: PlankaClient, spec: dict, dry_run: bool = False):
 
 def set_board_policy(client, spec, dry_run=False):
     board_id = require_string(spec, "boardId")
-    snapshot = client.request("GET", f"/api/boards/{urllib.parse.quote(board_id)}")
+    snapshot = read_board_snapshot(client, board_id)
     try:
         policy = validate_policy(spec.get("policy"), snapshot)
         cards = policy_cards(snapshot)
         if len(cards) > 1:
             raise PolicyError("Multiple policy cards; resolve duplicates before updating")
         existing = cards[0] if cards else None
+        if existing:
+            reject_linked_card(existing)
         description = render_policy(policy, existing.get("description") or "" if existing else "")
     except PolicyError as exc:
         raise SystemExit(str(exc)) from exc
@@ -1041,7 +1182,7 @@ def set_board_policy(client, spec, dry_run=False):
     else:
         client.request("POST", f"/api/lists/{urllib.parse.quote(list_id)}/cards",
                        {"name": TITLE, "description": description, "type": "project", "position": 65536})
-    actual = read_board_policy(client.request("GET", f"/api/boards/{urllib.parse.quote(board_id)}"))
+    actual = read_board_policy(read_board_snapshot(client, board_id))
     expected_ids = policy["wipListIds"]
     if actual["wipLimit"] != policy["wipLimit"] or actual["policySource"].get("wipListIds") != expected_ids:
         raise SystemExit("Shared policy verification failed")
@@ -1051,13 +1192,13 @@ def set_board_policy(client, spec, dry_run=False):
 def cmd_policy_read(args):
     client = make_client()
     try:
-        print_json(read_board_policy(client.request("GET", f"/api/boards/{urllib.parse.quote(args.board_id)}")))
+        print_json(read_board_policy(read_board_snapshot(client, args.board_id)))
     except PolicyError as exc:
         raise SystemExit(str(exc)) from exc
 
 
 def cmd_policy_set(args):
-    print_json(set_board_policy(make_client(), load_json_arg(args), args.dry_run))
+    print_json(set_board_policy(make_client(dry_run=args.dry_run), load_json_arg(args), args.dry_run))
 
 
 def cmd_whoami(args):
@@ -1138,7 +1279,7 @@ def cmd_move_card(args):
 
 
 def cmd_comment(args):
-    client = make_client()
+    client = make_client(dry_run=args.dry_run)
     if args.file or args.stdin:
         spec = load_json_arg(args)
     else:
@@ -1155,21 +1296,24 @@ def cmd_comment(args):
 
 
 def cmd_publish_card(args):
-    client = make_client()
+    client = make_client(dry_run=args.dry_run)
     spec = load_json_arg(args)
     print_json(publish_card(client, spec, dry_run=args.dry_run, update_existing=not args.no_update_existing))
 
 
 def cmd_complete_card(args):
-    client = make_client()
+    client = make_client(dry_run=args.dry_run)
     spec = load_json_arg(args)
     print_json(complete_card(client, spec, dry_run=args.dry_run))
 
 
 def cmd_apply_plan(args):
-    client = make_client()
-    spec = load_json_arg(args)
-    print_json(apply_plan(client, spec, dry_run=args.dry_run))
+    try:
+        result = apply_plan(make_client(dry_run=args.dry_run), load_json_arg(args), dry_run=args.dry_run)
+    except (PlankaError, SystemExit, OSError, ValueError, KeyError, TypeError) as exc:
+        result = plan_failure(args.dry_run, [], None, "preflight", exc)
+    print_json(result)
+    return 0 if result["ok"] else 1
 
 
 def cmd_ensure_project_managers(args):
@@ -1299,8 +1443,7 @@ def build_parser():
 def main(argv=None) -> int:
     args = build_parser().parse_args(argv)
     try:
-        args.func(args)
-        return 0
+        return args.func(args) or 0
     except PlankaError as exc:
         print_json({"status": exc.status, "error": str(exc), "body": exc.body})
         return 1

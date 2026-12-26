@@ -89,7 +89,7 @@ Supported publish spec fields:
 Behavior:
 
 - Resolves project, board, and list by exact name or id.
-- Creates a missing board only when `createBoardIfMissing` is true. Board creation uses `POST /api/projects/{projectId}/boards` and requires project-manager permission.
+- Only `publish-card` can create a missing board by name with `createBoardIfMissing: true`. Supplying `boardId`, `cardId` or `listId` requires an existing board. Creation uses `POST /api/projects/{projectId}/boards` and requires project-manager permission.
 - Creates the target list if it does not exist.
 - Uses `type: "project"` by default, because `story` cards do not render task lists.
 - Resolves an explicit `cardId`, then the persisted `[kanban-item:<workItemKey>]` description marker, then a unique exact title across the board. Missing explicit IDs and ambiguous or conflicting identities fail instead of creating a replacement. Existing names are retained when targeting by ID/key.
@@ -127,7 +127,7 @@ Supported complete-card spec fields:
 
 Behavior:
 
-- Resolves the card by `cardId`, or by exact `title` inside a resolved board.
+- `complete-card` and `comment` resolve an existing card by `cardId` or exact `title` inside a resolved board. Neither command creates boards. Both check the live card ID and board ID and reject linked placements, as does `publish-card` for an existing card.
 - `sourceList` narrows title lookup and avoids ambiguous same-title cards.
 - Moves the card only when `moveToList` or `moveToListId` is present.
 - Completes only exact names selected by `completeTasks` or `taskNames`, each backed by an `evidence` entry. Blanket completion and ambiguous names are rejected. Evidence is recorded in a comment; checklist updates precede the card move.
@@ -161,7 +161,11 @@ Use `apply-plan` for compound operations that must run in order:
 }
 ```
 
-Supported operation actions are `publish-card`, `complete-card`, and `comment`. `apply-plan` stops at the first failed operation and returns `completedSteps` plus `failedStep`, making retries auditable.
+Supported actions are `publish-card`, `complete-card`, and `comment`. Each plan targets one board. `metadata.boardId`, top-level `boardId`, operation board IDs and live card boards must agree. Plans without metadata can still specify the board on individual operations. Use separate plans for separate boards.
+
+After authentication, `--dry-run` permits only GET requests. A preview may reference a preceding planned creation on a resolved board by repeating the same `workItemKey` in `publish-card` or `complete-card`. `dependsOnCreateStep` identifies the zero-based creation step. Completion validates planned tasks and evidence. The new card ID remains null until execution.
+
+`apply-plan` stops on failure and exits nonzero. Its JSON includes `completedSteps` and `failedStep` in both preview and execution. For a plan-level preflight failure the index is null. Reconcile any partial changes before retrying.
 
 For comments with Chinese or multiline text, prefer a JSON spec:
 

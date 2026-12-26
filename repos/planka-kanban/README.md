@@ -11,6 +11,7 @@ Codex skill for inspecting and editing PLANKA kanban boards through the REST API
 - `scripts/planka_pro.py`: Isolated Pro 2.5.0 operations with preview and read-back verification.
 - [Community compatibility](references/community.md) and [Pro operations](references/pro-2.5.md): active edition-specific contracts, examples and verification limits.
 - `scripts/test_publish_identity.py`: Offline regression coverage for card identity, retry recovery and checklist/comment deduplication.
+- `scripts/test_plan_safety.py`: Offline checks for read-only previews, board and card validation, planned completions and failure reporting.
 - `references/api.md`: Practical PLANKA REST API notes.
 - [Shared WIP policy](references/shared-wip.md): maintained workflow stages, board-owned capacity, archive exemption and cache synchronization.
 - `agents/openai.yaml`: Codex skill interface metadata.

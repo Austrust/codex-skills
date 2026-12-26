@@ -19,7 +19,7 @@ Community server. Unknown versions are not automatically treated as Pro.
 live evidence. Read only the relevant edition reference.
 
 For Pro linked cards, resolve `linkedCardId` and intended source/placement scope
-before a write. Do not run common publish/complete flows on linked placements.
+before a write. Common publish, complete and comment flows reject linked placements.
 Public sharing, permissions and recurring-task configuration are separate
 operations, not side effects of ordinary task capture.
 
@@ -43,7 +43,7 @@ Read [references/shared-wip.md](references/shared-wip.md) to configure or inspec
 
 ## Quick Start
 
-1. Read [references/local-context.md](references/local-context.md) first when it exists: it holds only what this machine needs to talk to the instance — URL, credentials env vars, account mapping (agent vs. owner account), board index, assignee conventions. It is git-ignored and maintained outside the repository. Operational findings (write-side failure modes, archive mechanics, read-shape quirks) belong in the user's knowledge base, not here.
+1. When `references/local-context.md` exists, read it first for machine-specific connection details, credential environment variable names, account mapping, board index and assignee conventions. It is git-ignored and maintained outside the repository. Operational findings (write-side failure modes, archive mechanics, read-shape quirks) belong in the user's knowledge base, not here.
 2. Read [references/api.md](references/api.md) when endpoint details, payload fields, or permission boundaries matter, especially its membership/attachment write guidance, batch recovery, and observed response/state semantics.
 3. Use `scripts/planka_cli.py` for common operations before hand-writing HTTP calls.
 4. Authenticate with `PLANKA_BASE_URL` (also accepts `PLANK_USER_BASE_URL`) plus either `PLANKA_API_KEY` or `PLANKA_USERNAME`/`PLANKA_PASSWORD`.
@@ -55,7 +55,7 @@ Read [references/shared-wip.md](references/shared-wip.md) to configure or inspec
 - Never print tokens, API keys, passwords, cookies, pending tokens, or full authorization headers.
 - Redact secrets as `<redacted>` in summaries.
 - Treat `POST /api/access-tokens/accept-terms` as a user-visible account state change; only call it when the user authorizes accepting terms.
-- Prefer dry-run summaries for multi-card changes. Show the target project/board/list/card names and IDs before writing.
+- Preview multi-card changes with `--dry-run`. After authentication the CLI permits only GET requests during preview. Show the target project/board/list/card names and IDs before writing.
 - For live boards, make the smallest change that verifies capability, then stop unless the user asked for broader edits.
 - If the instance returns `403`, inspect the response `X-Exit` header and body. Common causes are `termsAcceptanceRequired`, `notEnoughRights`, or admin-only endpoints.
 
@@ -159,7 +159,11 @@ python scripts/planka_cli.py apply-plan --file plan.json --dry-run
 python scripts/planka_cli.py apply-plan --file plan.json
 ```
 
-`apply-plan` stops at the first failed operation and reports completed steps plus the failed step, so a retry can start from a known state. Empty operation arrays are valid no-ops.
+Keep each `apply-plan` on one board. A supplied `metadata.boardId` or top-level `boardId` binds every operation, including card-only references. The CLI rejects conflicts with operation targets and live card details. `comment` and `complete-card` require an existing board and never create one.
+
+During preview, a new card followed by another publish or completion on the same board and `workItemKey` reports `dependsOnCreateStep` with the zero-based creation step. The preview checks planned checklist names and evidence without assigning a card ID. Verify the real ID and checklist after applying.
+
+`apply-plan` exits nonzero on failure, including during preview. Read `completedSteps` and `failedStep` before retrying. A preflight failure has no completed steps. Empty operation arrays remain valid no-ops.
 
 For stable publishing, `publish-card` accepts `cardId` for an existing card or `workItemKey` for a new logical task. It resolves ID, then the exact `[kanban-item:<key>]` description marker, then a unique title across the board. A missing explicit ID, duplicate identity, or conflicting keyed title fails instead of creating a replacement. The identity marker is written in the same request as card creation, so a retry after a lost response can reuse the card even after a rename or list move. Preserve the same key on every operation/retry; do not generate one per API call. Existing card names are retained when targeting by ID/key. Description edits preserve existing identity markers.
 

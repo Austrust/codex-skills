@@ -33,7 +33,7 @@ jobs:
       - name: Commit updated pins
         shell: pwsh
         run: |
-          git add -- manifest/skills.json repos/anti-defensive-writing repos/grill-me repos/research-paper-writing
+          git add -- manifest/skills.json repos/anti-defensive-writing repos/grill-me repos/research-paper-writing repos/homebox-cli
           if ($LASTEXITCODE -ne 0) { throw 'Staging upstream pins failed.' }
           git diff --cached --quiet
           if ($LASTEXITCODE -eq 0) { Write-Host 'Upstreams unchanged.'; exit 0 }

@@ -86,6 +86,52 @@ class KanbanContextTests(unittest.TestCase):
         self.assertNotIn("owner@example.com", serialized)
         self.assertNotIn("secret-value", serialized)
 
+    def test_snapshot_redacts_entire_assignments_and_preserves_link_scope(self):
+        cards = [{"id": "link", "name": "Ref", "linkedCardId": "foreign"},
+                 {"id": "foreign", "boardId": "elsewhere", "name": "foreign content"}]
+        assignments = ("PLANKA_API_KEY=sentinel-a", '"PLANKA_PASSWORD": "two words sentinel-b"',
+                       "Authorization: Basic sentinel-c", "Cookie: id=123; tail=sentinel-d",
+                       "planka_password =\nsentinel-e", "api_key: |\n  sentinel-f\n  sentinel-g",
+                       "password='first line\nsentinel-h'", '"token": "sentinel-i"',
+                       "Authorization:\n Basic sentinel-j", "access_token=sentinel-k")
+        for index, text in enumerate(assignments):
+            cards.append({"id": str(index), "name": "Example", "description": "Summary\n" + text})
+        payload = live_board("b", "Board", [], cards)
+        payload["included"]["taskLists"] = [{"id": "foreign-checks", "cardId": "foreign", "name": "foreign content"}]
+        payload["included"]["tasks"] = [{"taskListId": "foreign-checks", "name": "foreign content"}]
+        snapshot = build_offline_snapshot(projects(payload["item"]), {"b": payload})
+        self.assertNotIn("sentinel", str(snapshot))
+        self.assertNotIn("foreign content", str(snapshot))
+        cached = snapshot["boards"][0]["included"]["cards"]
+        self.assertEqual(cached[0]["linkedCardId"], "foreign")
+        self.assertEqual([card["description"] for card in cached[1:]], ["Summary\n<redacted>"] * len(assignments))
+
+    def test_workspace_scoring_uses_whole_markers_in_both_directions(self):
+        snapshot = snapshot_with_two_boards()
+        paper = next(b for b in snapshot["boards"] if b["item"]["id"] == "board-paper")
+        learning = {"title": "Previous", "status": "todo", "boardId": "board-paper",
+                    "listId": "paper-todo", "listName": "待办"}
+        for known, query in (("paper-old", "paper"), ("paper", "paper-old"), ("paper-old", "paper/old"),
+                             ("paper old", "paper"), ("paper-old", "paper_old")):
+            marker = "C:/work/" + known
+            paper["included"]["cards"][0]["description"] = f"Workspace: `{marker}`"
+            memory = learn_route(DEFAULT_MEMORY, dict(learning, workspaceMarkers=[marker]))
+            route = {"title": "Unrelated", "status": "todo", "workspaceMarkers": ["C:/work/" + query]}
+            with self.subTest(known=known, query=query):
+                result = route_task(snapshot, memory, route)
+                self.assertTrue(result["needsConfirmation"])
+                self.assertEqual([c["score"] for c in result["candidates"]], [0.25, 0.25])
+                exact = route_task(snapshot, memory, dict(route, workspaceMarkers=[marker]))
+                self.assertIn("learned workspace route", exact["selected"]["reasons"])
+                self.assertIn("workspace marker appears in board content", exact["selected"]["reasons"])
+
+    def test_unrelated_workspace_cannot_supply_a_fallback_list(self):
+        snapshot = snapshot_with_two_boards()
+        memory = learn_route(DEFAULT_MEMORY, {"boardId": "board-paper", "listId": "paper-todo",
+            "title": "Capture", "listName": "Custom", "status": "inbox", "workspaceMarkers": ["paper-old"]})
+        result = route_task(snapshot, memory, {"title": "Another", "workspaceMarkers": ["paper"]})
+        self.assertEqual(result["candidates"], [])
+
     def test_semantic_board_content_selects_patent_todo(self):
         result = route_task(
             snapshot_with_two_boards(),

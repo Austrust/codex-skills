@@ -37,8 +37,14 @@ class PlankaClient:
     def __init__(self, base_url: str, token: str | None = None):
         self.base_url = base_url.rstrip("/")
         self.token = token
+        self.read_only = False
+
+    def _check_method(self, method):
+        if self.read_only and method.upper() != "GET":
+            raise PlankaError(None, "Dry-run blocked a non-GET request")
 
     def request(self, method: str, path: str, data: dict | None = None, token: str | None = None):
+        self._check_method(method)
         url = self.base_url + path
         body = None
         headers = {"Accept": "application/json"}
@@ -72,6 +78,7 @@ class PlankaClient:
         fields: dict,
         token: str | None = None,
     ):
+        self._check_method(method)
         boundary = f"----codex-planka-{uuid.uuid4().hex}"
         chunks = []
         for key, value in fields.items():
@@ -121,5 +128,4 @@ class PlankaClient:
             raise PlankaError(None, 'Login did not return an access token; inspect required authentication step without accepting terms or changing account state')
         self.token = data["item"]
         return self.token
-
 

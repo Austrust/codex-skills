@@ -15,7 +15,7 @@ from copy import deepcopy
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
-from shared_policy import read_board_policy, PolicyError
+from shared_policy import policy_cards, read_board_policy, PolicyError
 
 
 STATUSES = ("inbox", "todo", "in_progress", "blocked", "review", "done")
@@ -28,12 +28,20 @@ ROLE_TERMS = {
     "done": ("已完成", "完成", "done", "complete", "completed", "finished"),
 }
 SECRET_PATTERNS = (
+    # Header values, quoted assignments and cookies can span several tokens or
+    # lines. Keep only the text preceding the first assignment in this field.
+    re.compile(r'''["']?(?<![a-z0-9_])(?:(?:PLANKA_)?(?:api[_-]?key|password|token)|'''
+               r'''(?:access|refresh)[_-]?token|authorization|cookie|set-cookie)["']?\s*[:=].*''',
+               re.IGNORECASE | re.DOTALL),
     re.compile(r"\bBearer\s+[A-Za-z0-9._~+/=-]+", re.IGNORECASE),
     re.compile(r"\b(?:ghp|github_pat)_[A-Za-z0-9_]{12,}\b"),
     re.compile(r"\bsk-[A-Za-z0-9_-]{12,}\b"),
-    re.compile(r"\b(?:PLANKA_API_KEY|PLANKA_PASSWORD|Authorization)\s*[:=]", re.IGNORECASE),
 )
 EMAIL_PATTERN = re.compile(r"\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b", re.IGNORECASE)
+WORKSPACE_FIELD = re.compile(
+    r"(?:^|[\s;；])(?:workspace(?:[ \t]*marker)?|工作区(?:标记)?)[ \t]*[:：=][ \t]*([^\r\n;；]+)",
+    re.IGNORECASE,
+)
 PROJECT_FIELDS = ("id", "name")
 BOARD_FIELDS = ("id", "projectId", "name", "position")
 INCLUDED_FIELDS = {
@@ -42,6 +50,7 @@ INCLUDED_FIELDS = {
         "id",
         "boardId",
         "listId",
+        "linkedCardId",
         "name",
         "description",
         "type",
@@ -182,12 +191,31 @@ def clean_fields(value: Any, fields: tuple[str, ...]) -> dict[str, Any]:
         if key not in value:
             continue
         item = value[key]
+        if isinstance(item, (dict, list)):
+            continue  # Only scalar fields belong in the offline cache.
         if isinstance(item, str):
             for pattern in SECRET_PATTERNS:
                 item = pattern.sub("<redacted>", item)
             item = EMAIL_PATTERN.sub("<redacted-email>", item)
         cleaned[key] = item
     return cleaned
+
+
+def scoped_included(included: dict[str, Any], board_id: str) -> dict[str, Any]:
+    """Exclude foreign Pro sources before routing, policy lookup and matching."""
+    scoped = dict(included)
+    for key in ("lists", "cards", "labels"):
+        scoped[key] = [item for item in included.get(key, []) if isinstance(item, dict)
+                       and item.get("boardId", board_id) == board_id]
+    card_ids = {card["id"] for card in scoped["cards"] if "id" in card}
+    for key in ("taskLists", "cardLabels"):
+        if isinstance(included.get(key), list):
+            scoped[key] = [item for item in included[key] if isinstance(item, dict) and item.get("cardId") in card_ids]
+    if isinstance(included.get("tasks"), list) and isinstance(scoped.get("taskLists"), list):
+        task_list_ids = {item["id"] for item in scoped["taskLists"] if "id" in item}
+        scoped["tasks"] = [item for item in included["tasks"] if isinstance(item, dict)
+                           and item.get("taskListId") in task_list_ids]
+    return scoped
 
 
 def build_offline_snapshot(
@@ -211,7 +239,10 @@ def build_offline_snapshot(
             key: [clean_fields(entry, fields) for entry in included.get(key, []) if isinstance(entry, dict)]
             for key, fields in INCLUDED_FIELDS.items()
         }
-        boards.append({"projectName": project.get("name"), "item": item, "included": sanitized})
+        if item.get("id") != board_id:
+            raise ContextError("Board payload does not match the requested board")
+        boards.append({"projectName": project.get("name"), "item": item,
+                       "included": scoped_included(sanitized, board_id)})
     boards.sort(key=lambda value: (str(value.get("projectName") or ""), str(value.get("item", {}).get("name") or "")))
     return {
         "schemaVersion": 1,
@@ -223,6 +254,8 @@ def build_offline_snapshot(
 
 def shared_board_config(board):
     try:
+        if any(card.get("linkedCardId") for card in policy_cards(board)):
+            raise ContextError("A linked card cannot define the board's WIP policy")
         return read_board_policy(board)
     except PolicyError as exc:
         raise ContextError(str(exc)) from exc
@@ -287,6 +320,26 @@ def normalize(value: str) -> str:
     return re.sub(r"[\s\-_—–:：/\\]+", " ", text).strip()
 
 
+def declared_workspaces(text: str) -> set[str]:
+    return {field.strip().strip("`'\"“”‘’") for field in WORKSPACE_FIELD.findall(text)}
+
+
+def contains_workspace(text: str, markers: list[str]) -> bool:
+    """Match a whole literal marker, preserving path separators and punctuation."""
+    if not markers:
+        return False
+    declared = declared_workspaces(text)
+    if declared.intersection(markers):
+        return True
+    if declared:
+        # Spaces within a declared path are part of its name.
+        text = WORKSPACE_FIELD.sub("\n", text)
+    return any(marker and re.search(
+        r'''(?:^|[\s=：;,，；`'"“‘(（\[{]|(?<![A-Za-z]):)''' + re.escape(marker) +
+        r'''(?=$|[\s;,，；。`'"”’)）\]}])''', text
+    ) for marker in markers)
+
+
 def text_features(value: str) -> set[str]:
     text = normalize(value)
     features = {token for token in re.findall(r"[a-z0-9][a-z0-9.]+", text) if len(token) >= 2}
@@ -325,7 +378,7 @@ def board_text(board: dict[str, Any], memory: dict[str, Any]) -> str:
     included = board.get("included", {})
     for key in ("lists", "cards", "taskLists", "tasks", "labels"):
         for item in included.get(key, []):
-            if isinstance(item, dict):
+            if isinstance(item, dict) and not item.get("linkedCardId"):
                 parts.extend(str(item.get(field) or "") for field in ("name", "description"))
     return "\n".join(parts)
 
@@ -368,13 +421,10 @@ def validate_route_input(raw: Any) -> dict[str, Any]:
 def matching_workspace_boost(
     memory: dict[str, Any], markers: list[str], status: str, board_id: str, list_id: str
 ) -> tuple[float, list[str]]:
-    normalized_markers = [normalize(marker) for marker in markers]
     for route in memory.get("workspaceRoutes", []):
         if not isinstance(route, dict) or route.get("status") != status:
             continue
-        learned = normalize(str(route.get("marker") or ""))
-        marker_matches = any(learned and (learned in marker or marker in learned) for marker in normalized_markers)
-        if marker_matches and str(route.get("boardId")) == board_id and str(route.get("listId")) == list_id:
+        if route.get("marker") in markers and str(route.get("boardId")) == board_id and str(route.get("listId")) == list_id:
             return 0.55, ["learned workspace route"]
     return 0.0, []
 
@@ -396,7 +446,8 @@ def route_task(snapshot_raw: Any, memory: dict[str, Any], route_raw: Any) -> dic
     if not isinstance(snapshot_raw, dict) or snapshot_raw.get("schemaVersion") != 1:
         raise ContextError("offline-board.json must be a schemaVersion 1 object")
     route = validate_route_input(route_raw)
-    query_text = " ".join([route["title"], route["summary"], *route["keywords"], *route["workspaceMarkers"]])
+    # Fuzzy text scoring would turn path components into unrelated keywords.
+    query_text = " ".join([route["title"], route["summary"], *route["keywords"]])
     query_normalized = normalize(query_text)
     query_features = text_features(query_text)
     candidates = []
@@ -419,6 +470,7 @@ def route_task(snapshot_raw: Any, memory: dict[str, Any], route_raw: Any) -> dic
                 if isinstance(item, dict)
                 and item.get("status") == route["status"]
                 and str(item.get("boardId")) == board_id
+                and item.get("marker") in route["workspaceMarkers"]
             ]
             learned_routes.sort(key=lambda item: int(item.get("useCount") or 0), reverse=True)
             for learned in learned_routes:
@@ -433,13 +485,17 @@ def route_task(snapshot_raw: Any, memory: dict[str, Any], route_raw: Any) -> dic
 
         target_id = str(target.get("id"))
         searchable = board_text(board, memory)
-        searchable_normalized = normalize(searchable)
         reasons = []
         score = 0.25 * list_scores.get(route["status"], 0.0)
         if list_scores.get(route["status"], 0.0):
             reasons.append(f"{route['status']} list name match")
 
-        lexical = feature_coverage(query_features, text_features(searchable))
+        # A whole workspace counts as one term. A shared parent directory or
+        # filename fragment supplies no evidence for this board.
+        workspace_hit = contains_workspace(searchable, route["workspaceMarkers"])
+        hits = len(query_features & text_features(searchable)) + int(workspace_hit)
+        terms = len(query_features) + int(bool(route["workspaceMarkers"]))
+        lexical = hits / terms if terms else 0.0
         if lexical:
             score += 0.45 * lexical
             reasons.append("conversation terms match board content")
@@ -450,8 +506,7 @@ def route_task(snapshot_raw: Any, memory: dict[str, Any], route_raw: Any) -> dic
             score += 0.25
             reasons.append("project or board name appears in conversation")
 
-        normalized_markers = [normalize(marker) for marker in route["workspaceMarkers"]]
-        if any(marker and marker in searchable_normalized for marker in normalized_markers):
+        if workspace_hit:
             score += 0.35
             reasons.append("workspace marker appears in board content")
 
@@ -605,13 +660,12 @@ def learn_route(memory: dict[str, Any], raw: Any, learned_at: str | None = None)
     timestamp = learned_at or utc_now()
     updated = deepcopy(memory)
     for marker in learning["workspaceMarkers"]:
-        normalized_marker = normalize(marker)
         existing = next(
             (
                 item
                 for item in updated["workspaceRoutes"]
                 if isinstance(item, dict)
-                and normalize(str(item.get("marker") or "")) == normalized_marker
+                and item.get("marker") == marker
                 and item.get("status") == learning["status"]
                 and str(item.get("boardId")) == learning["boardId"]
                 and str(item.get("listId")) == learning["listId"]

@@ -13,8 +13,9 @@ import unicodedata
 from copy import deepcopy
 from pathlib import Path
 from typing import Any
-from kanban_context import state_root, ContextError
-from shared_policy import read_board_policy, policy_cards, PolicyError
+from kanban_context import (ContextError, SECRET_PATTERNS, contains_workspace,
+                            declared_workspaces, scoped_included, shared_board_config, state_root)
+from shared_policy import policy_cards
 
 
 STATUSES = ("inbox", "todo", "in_progress", "blocked", "review", "done")
@@ -56,12 +57,7 @@ NEXT_KEYS = {
     "steps",
     "dueDate",
 }
-SECRET_PATTERNS = (
-    re.compile(r"\bBearer\s+[A-Za-z0-9._~+/=-]+", re.IGNORECASE),
-    re.compile(r"\b(?:ghp|github_pat)_[A-Za-z0-9_]{12,}\b"),
-    re.compile(r"\bsk-[A-Za-z0-9_-]{12,}\b"),
-    re.compile(r"\b(?:PLANKA_API_KEY|PLANKA_PASSWORD|Authorization)\s*[:=]", re.IGNORECASE),
-)
+ITEM_MARKER = re.compile(r"\[kanban-item:([^\]]+)\]")
 
 
 class ValidationError(ValueError):
@@ -203,44 +199,71 @@ def validate_board(config: dict[str, Any], raw: Any) -> dict[str, Any]:
     lists = included.get("lists")
     if not isinstance(lists, list):
         raise ValidationError("board snapshot must contain included.lists")
-    names = [item.get("name") for item in lists if isinstance(item, dict)]
+    cards = board_cards(board)
+    if (not isinstance(item, dict) or not item.get("id")) and any(not card.get("boardId") for card in cards):
+        raise ValidationError("Cannot verify card scope without board snapshot item.id or card boardId")
+    scoped = scoped_included(included, config["boardId"])
+    names = [item.get("name") for item in scoped["lists"]]
     for status, expected in config["lists"].items():
         count = names.count(expected)
         if count != 1:
             raise ValidationError(
                 f"configured {status} list {expected!r} must exist exactly once in board snapshot; found {count}"
             )
-    board_cards(board)
-    return board
+    return {**board, "included": scoped}
 
 
 def workspace_match(card: dict[str, Any], markers: list[str]) -> bool:
-    if not markers:
-        return False
-    description = str(card.get("description") or "").casefold()
-    return any(marker.casefold() in description for marker in markers)
+    description = str(card.get("description") or "")
+    declared = declared_workspaces(description)
+    if declared:
+        return bool(declared.intersection(markers))
+    return contains_workspace(description, markers)
 
 
 def resolve_card_id(
     task: dict[str, Any], cards: list[dict[str, Any]], workspace_markers: list[str]
 ) -> tuple[str | None, str, str | None]:
+    key = task.get("_itemKey")
+    links = [card for card in cards if card.get("linkedCardId")]
+    cards = [card for card in cards if not card.get("linkedCardId")]
+    link_error = "A linked card requires separate source and placement review"
+
+    def matched(card, method):
+        # An explicit ID alone can refer to a renamed card without its goal ID.
+        # Never let a title fallback override an existing identity.
+        if method != "explicit_id" or task.get("goalId") or task.get("taskKey"):
+            keys = set(ITEM_MARKER.findall(card.get("description") or ""))
+            if keys and keys != {key}:
+                raise ValidationError("Card has a different workItemKey; verify the goal and workspace")
+        return card["id"], method, card["name"]
+
+    marker = f"[kanban-item:{key}]" if key else None
+    keyed = [card for card in cards if marker and marker in (card.get("description") or "")]
+    if len(keyed) > 1:
+        raise ValidationError("multiple cards share a work item key; resolve duplicates before writing")
     explicit = task.get("cardId")
     if explicit:
+        if any(card["id"] == explicit for card in links):
+            raise ValidationError(link_error)
         matches = [card for card in cards if card["id"] == explicit]
         if len(matches) != 1:
             raise ValidationError(f"task {task['title']!r} cardId {explicit!r} was not found exactly once")
-        return explicit, "explicit_id", matches[0]["name"]
+        if keyed and keyed[0]["id"] != explicit:
+            raise ValidationError("cardId conflicts with workItemKey")
+        return matched(matches[0], "explicit_id")
 
-    marker = f"[kanban-item:{task['_itemKey']}]" if task.get('_itemKey') else None
-    keyed = [card for card in cards if marker and marker in (card.get('description') or '')]
-    if len(keyed) > 1:
-        raise ValidationError("multiple cards share a work item key; resolve duplicates before writing")
     if keyed:
-        return keyed[0]['id'], 'work_item_key', keyed[0]['name']
+        return matched(keyed[0], "work_item_key")
+    if marker and any(marker in (card.get("description") or "") for card in links):
+        raise ValidationError(link_error)
 
     exact = [card for card in cards if card["name"] == task["title"]]
     if len(exact) == 1:
-        return exact[0]["id"], "exact_title", exact[0]["name"]
+        declared = declared_workspaces(str(exact[0].get("description") or ""))
+        if workspace_markers and declared and not declared.intersection(workspace_markers):
+            raise ValidationError("Exact title belongs to a different workspace; verify the card before writing")
+        return matched(exact[0], "exact_title")
     if len(exact) > 1:
         raise ValidationError(f"task {task['title']!r} has multiple exact-title card matches")
 
@@ -248,9 +271,12 @@ def resolve_card_id(
     normalized = [card for card in cards if normalize_title(card["name"]) == normalized_title]
     qualified = [card for card in normalized if workspace_match(card, workspace_markers)]
     if len(qualified) == 1:
-        return qualified[0]["id"], "normalized_title_workspace", qualified[0]["name"]
+        return matched(qualified[0], "normalized_title_workspace")
     if len(normalized) > 1 or len(qualified) > 1:
         raise ValidationError(f"task {task['title']!r} has ambiguous normalized-title card matches")
+    if any(card["name"] == task["title"] or (normalize_title(card["name"]) == normalized_title
+           and workspace_match(card, workspace_markers)) for card in links):
+        raise ValidationError(link_error)
     return None, "proposed_create", None
 
 
@@ -499,7 +525,8 @@ def validate_flow(config, summary, board):
             if dep == "无":
                 continue
             matches = [c for c in cards if c["id"] == dep or c["name"] == dep]
-            satisfied = len(matches) == 1 and done_name is not None and lists.get(matches[0].get("listId")) == done_name
+            satisfied = (len(matches) == 1 and not matches[0].get("linkedCardId")
+                         and done_name is not None and lists.get(matches[0].get("listId")) == done_name)
             if not matches:
                 satisfied = bool(t["dependencyEvidence"].get(dep))
             if not satisfied:
@@ -551,12 +578,15 @@ def compile_plan(config_raw: Any, summary_raw: Any, board_raw: Any | None = None
         summary['tasks'].append(normalized)
         summary['primaryNextTask'] = None
     required_statuses = {task["status"] for task in summary["tasks"]}
-    try:
-        remote = read_board_policy(board_raw) if board_raw is not None else {"wipLimit": None, "wipLists": [], "policySource": {"kind": "missing"}}
-    except PolicyError as exc:
-        raise ValidationError(str(exc)) from exc
-    config = validate_config({**require_object(config_raw, "config"), **remote}, required_statuses)
+    # Ignore cached capacity. Only a policy on the selected board is authoritative.
+    missing = {"wipLimit": None, "wipLists": [], "policySource": {"kind": "missing"}}
+    config = validate_config({**require_object(config_raw, "config"), **missing}, required_statuses)
     board = validate_board(config, board_raw) if board_raw is not None else None
+    if board is not None:
+        try:
+            config.update(shared_board_config(board))
+        except ContextError as exc:
+            raise ValidationError(str(exc)) from exc
     resolved = deepcopy(summary)
     match_preview = []
     policy_ids = {c["id"] for c in policy_cards(board)} if board else set()
@@ -570,9 +600,12 @@ def compile_plan(config_raw: Any, summary_raw: Any, board_raw: Any | None = None
             task["cardId"] = card_id
             task["_matchedCardTitle"] = matched_card_title
             task['_matchedBy'] = matched_by
-            if card_id and task.get('_nextCandidate'):
+            if card_id:
                 live = next(c for c in cards if c['id'] == card_id)
                 live_list = next((x['name'] for x in board['included']['lists'] if x['id'] == live.get('listId')), None)
+                if "listId" in live and live_list is None:
+                    raise ValidationError("Matched card listId is not on the configured board")
+            if card_id and task.get('_nextCandidate'):
                 live_status = next((role for role, name in config['lists'].items() if name == live_list), None)
                 if live_status is None:
                     raise ValidationError('matched next task has an unmapped live state; update it explicitly')
@@ -591,8 +624,10 @@ def compile_plan(config_raw: Any, summary_raw: Any, board_raw: Any | None = None
                             # Repair an interrupted publish of this exact next-task identity.
                             task['_skipNextUpdate'] = False
         else:
-            matched_by = "explicit_id" if task.get("cardId") else "proposed_create"
-            matched_card_title = task["title"] if task.get("cardId") else None
+            if task.get("cardId"):
+                raise ValidationError("A board snapshot is required to verify cardId")
+            matched_by = "proposed_create"
+            matched_card_title = None
         match_preview.append(
             {
                 "title": task["title"],
@@ -771,7 +806,7 @@ def main(argv: list[str] | None = None) -> int:
         config = load_json(args.config or default_config_path())
         summary = load_json(args.input)
         board_path = args.board or default_board_path()
-        board = load_json(board_path) if board_path.exists() else None
+        board = load_json(board_path) if args.board or board_path.exists() else None
         plan = compile_plan(config, summary, board)
         if args.output:
             write_json(args.output, plan)

@@ -1,8 +1,8 @@
 # Codex Skills
 
-Personal skills are maintained directly in this repository. Third-party skills
-remain Git submodules of their original authors, so updates do not depend on
-personal forks. `manifest/skills.json` schema 2 declares sources and dependencies.
+Most personal skills are maintained directly in this repository. HomeBox CLI
+and third-party skills use Git submodules from their original repositories.
+`manifest/skills.json` schema 2 declares sources and dependencies.
 
 **Latest release: `v2026.11.03` (2026-11-03)** — `maintain-knowledge-base` and
 `research-readme-index` updated; see [CHANGELOG.md](CHANGELOG.md) and the `latest` tag.
@@ -36,7 +36,7 @@ personal forks. `manifest/skills.json` schema 2 declares sources and dependencie
 | `maintain-knowledge-base` | [repos/maintain-knowledge-base](repos/maintain-knowledge-base/SKILL.md) | Personal source |
 | `research-illustrated-guide` | [repos/research-illustrated-guide](repos/research-illustrated-guide/SKILL.md) | Personal source |
 | `to-tickets` | [repos/grill-me/skills/engineering/to-tickets](https://github.com/mattpocock/skills/tree/688f28b1fffc493a91d0d92f4a41ec1a8a853194/skills/engineering/to-tickets) | Original-upstream submodule |
-| `homebox-cli` | [repos/homebox-cli](repos/homebox-cli/SKILL.md) | Personal source |
+| `homebox-cli` | [Austrust/homebox-cli](https://github.com/Austrust/homebox-cli) | Personal submodule |
 | `mechanical-drawing` | [repos/mechanical-drawing](repos/mechanical-drawing/SKILL.md) | Personal source |
 | `assembly-manual` | [repos/assembly-manual](repos/assembly-manual/SKILL.md) | Personal source |
 
@@ -99,7 +99,7 @@ Refresh all third-party sources directly from their original authors:
 ```powershell
 .\scripts\update-upstream.ps1
 python scripts/validate.py
-git add .gitmodules manifest/skills.json repos/anti-defensive-writing repos/grill-me repos/research-paper-writing
+git add -- manifest/skills.json repos/anti-defensive-writing repos/grill-me repos/research-paper-writing repos/homebox-cli
 git commit -m "Update third-party skills"
 git push
 ```
@@ -121,7 +121,8 @@ Preserve dependencies, licenses, attribution, and the runtime boundaries in
 ## Upstream attribution
 
 - `anti-defensive-writing`: [Kiterlin/anti-defensive-writing](https://github.com/Kiterlin/anti-defensive-writing).
-- `grilling` and `grill-me`: [mattpocock/skills](https://github.com/mattpocock/skills).
+- `grilling`, `grill-me` and `to-tickets`: [mattpocock/skills](https://github.com/mattpocock/skills).
+- `homebox-cli`: [Austrust/homebox-cli](https://github.com/Austrust/homebox-cli). Publish changes there before updating the collection pin.
 - `research-paper-writing`: [Master-cai/Research-Paper-Writing-Skills](https://github.com/Master-cai/Research-Paper-Writing-Skills).
 
 Their licenses, attribution, and histories remain with the original submodules.

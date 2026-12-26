@@ -1,14 +1,14 @@
 # Project Context and Handoff
 
-Updated: 2026-11-01
+Updated: 2026-12-26
 
 ## Current governance
 
 The user's 2026-10-08 decision replaces the former one-skill-one-repository model
-with a hybrid collection. All 12 personal skills are ordinary tracked source
-packages in `Austrust/codex-skills`. Five third-party skills use three submodules
-of their original authors: Kiterlin, mattpocock, and Master-cai. Personal forks
-are no longer part of the source or update chain.
+with a hybrid collection. `Austrust/codex-skills` tracks personal packages
+directly, with `Austrust/homebox-cli` maintained separately as a submodule.
+Third-party skills use the original repositories of Kiterlin, mattpocock and
+Master-cai. Check the manifest for the current set of packages and submodules.
 
 `manifest/skills.json` schema 2 declares `storage`, source paths, and dependencies.
 Personal `provenance` records original imports only. Third-party repository,

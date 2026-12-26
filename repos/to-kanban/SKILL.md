@@ -1,11 +1,13 @@
 ---
 name: to-kanban
-description: Turn the current Codex conversation into coherent outcome-level Planka work items or verified task updates; infer the destination board and list from shared routing state, preview all writes, and sync through planka-kanban after confirmation. Use when the user explicitly invokes $to-kanban or asks to rewrite, organize, or send the current conversation to Kanban without naming a board.
+description: 把当前讨论整理成 PLANKA 看板卡片或更新已有任务。用于“整理成看板待办”“同步到看板”或显式调用 $to-kanban。只要草稿时在聊天中返回，不连接服务。同步前核对目标、预演并确认。Turn a conversation into outcome-level PLANKA cards. Draft in chat or preview and confirm changes before syncing through planka-kanban.
 ---
 
 # To Kanban
 
 Treat this skill as the conversation-facing collection layer over `planka-kanban`. Infer where the work belongs, while delegating Planka authentication, reads, and writes to `planka-kanban`.
+
+If the user asks only for a chat draft, outline, or rewrite, return the proposed cards in chat and stop. Skip local state setup, routing, service calls and writes. Start the synchronization workflow below only when the user wants to prepare or send work to Planka. A request for a draft never authorizes a write.
 
 After an instance upgrade, run planka-kanban `capabilities` and read its matching
 edition reference. The compiler continues to emit common card operations on
@@ -45,6 +47,8 @@ The bundled `scripts/kanban_context.py` owns:
 - `current-board.json`: the matching offline board payload used by `compile_plan.py`.
 
 Never put credentials, cookies, users, email addresses, authorization headers, or full conversation transcripts in these files. Keep only the minimum task title, summary, workspace marker, route, and outcome needed to improve future routing.
+
+Refresh once before reusing snapshots from older versions. They may lack `linkedCardId` or retain credential values. A fresh snapshot redacts recognized credential assignments through the end of the affected field. Review any old exports separately and rotate credentials if exposed.
 
 ## Bootstrap and refresh
 
@@ -185,7 +189,7 @@ Run:
 py <to-kanban-skill>/scripts/kanban_context.py route --input <route-input.json> --output <route-result.json>
 ```
 
-The router scores exact workspace markers, board/project names, current board content, list-role names, and previously confirmed routes. It writes `current-route.json` and `current-board.json` only when one candidate clears both the confidence threshold and ambiguity margin.
+The router scores exact workspace markers, board/project names, current board content, list-role names, and previously confirmed routes. Keep the spelling, case and separators of workspace paths consistent. `paper`, `paper-old` and `paper/old` are distinct. In descriptions, put a marker on its own line or in backticks. The router writes `current-route.json` and `current-board.json` only when one candidate clears both the confidence threshold and ambiguity margin.
 
 When `selected` is present, use it without asking the user to name a board. When `needsConfirmation` is true, show the top candidates with their project, board, target list, score, and reasons, and ask the user to choose once. Persist the chosen IDs with:
 
@@ -197,16 +201,16 @@ Selection input is `{"boardId":"...","listId":"...","status":"todo"}`. Never res
 
 ## 4. Compile the Planka plan
 
-Fetch a fresh live payload for the selected board before card matching. Match an existing card only by:
+Fetch a fresh live payload for the selected board before card matching. Ignore cards and lists belonging to another board. Local linked placements still count toward WIP in active lists. If a request identifies only a linked placement, stop and verify the intended source and placement through `planka-kanban`. Match ordinary cards in this order:
 
 1. explicit `cardId`;
 2. one persisted `[kanban-item:<key>]` identity marker derived from `taskKey` or `goalId`;
-3. one exact title;
-4. one normalized title with an exact workspace marker.
+3. one exact title on an unmarked card;
+4. one normalized title on an unmarked card with an exact workspace marker.
 
 For legacy cards without an identity marker, inspect their scope before drafting. When the goal is clearly the same despite different wording, carry its verified `cardId`; do not use fuzzy matching to mutate an uncertain card. Retain established goal IDs and workspace markers in saved operation inputs.
 
-Multiple matches are an error. A non-matching quick capture becomes a new card.
+Multiple matches or conflicting stable identities require review. If a same-title legacy card declares a different `Workspace:` or `工作区：`, stop before creating or updating a card. Check the original goal, part and workspace before retrying. A non-matching quick capture becomes a new card.
 
 Write the structured conversation summary as UTF-8 JSON. Prefer a file-writing tool or Python with explicit UTF-8; do not pipe Chinese JSON through PowerShell. Then run:
 
