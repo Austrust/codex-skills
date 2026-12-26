@@ -89,6 +89,12 @@
       "submodule_path": "repos/grill-me"
     },
     {
+      "name": "research-data-archive",
+      "source_path": "repos/research-data-archive",
+      "targets": ["codex", "agents"],
+      "storage": "vendored"
+    },
+    {
       "name": "research-folder-organizer",
       "source_path": "repos/research-folder-organizer/research-folder-organizer",
       "targets": [

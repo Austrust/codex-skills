@@ -25,6 +25,7 @@ and third-party skills use Git submodules from their original repositories.
 | `grilling` | [repos/grill-me/skills/productivity/grilling](https://github.com/mattpocock/skills/tree/688f28b1fffc493a91d0d92f4a41ec1a8a853194/skills/productivity/grilling) | Original-upstream submodule |
 | `grill-me` | [repos/grill-me/skills/productivity/grill-me](https://github.com/mattpocock/skills/tree/688f28b1fffc493a91d0d92f4a41ec1a8a853194/skills/productivity/grill-me) | Original-upstream submodule |
 | `research-folder-organizer` | [repos/research-folder-organizer/research-folder-organizer](repos/research-folder-organizer/research-folder-organizer/SKILL.md) | Personal source |
+| `research-data-archive` | [repos/research-data-archive](repos/research-data-archive/SKILL.md) | Personal source |
 | `neat-freak` | [repos/neat-freak](repos/neat-freak/SKILL.md) | Personal source |
 | `planka-kanban` | [repos/planka-kanban](repos/planka-kanban/SKILL.md) | Personal source |
 | `to-kanban` | [repos/to-kanban](repos/to-kanban/SKILL.md) | Personal source |
