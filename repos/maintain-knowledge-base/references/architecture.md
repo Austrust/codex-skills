@@ -25,7 +25,7 @@
 ```text
 KnowledgeBase/
 ├─ README.md
-├─ AGENTS.md
+├─ AGENTS.md             （可选，仅在明确要求时用 --with-agents 生成）
 ├─ catalog/
 │  ├─ entities.csv
 │  ├─ relations.csv
@@ -62,7 +62,7 @@ KnowledgeBase/
 └─ archive/
 ```
 
-`catalog/` 是跨领域入口，不取代各领域的详细资料。`domains/` 保存长期对象；`knowledge/` 保存跨项目成立的知识；`projects/` 保存具体上下文；`sources/` 保存证据。
+`catalog/` 是跨领域入口。`domains/` 保存长期对象，`knowledge/` 保存跨项目成立的知识，`projects/` 保存具体上下文，`sources/` 保存证据。根 README 负责导航。`canonical_path` 指向的对象目录可以用 README 保存实体正文和元数据。
 
 ## 3. 五个信息层
 
@@ -105,9 +105,9 @@ KnowledgeBase/
 - 新增 `domains/<type>/` 前，确认至少存在多个长期对象或明确的高频查询。
 - 新增实体类型时，同时更新 `vocabulary.md`、ID 前缀和必要模板。
 - 新增关系词前，确认现有关系无法准确表达；给出方向、含义和示例。
-- 领域专用字段放在领域登记表或对象说明中，不不断扩张通用 `entities.csv`。
+- 领域专用字段放在领域登记表或对象说明中，`entities.csv` 只保留通用字段。
 - 大型数据、敏感资料或专用二进制文件可以外置，但必须保留路径、校验值、权限和来源说明。
-- 可生成搜索索引、向量索引或网页视图，但这些都是可重建的派生物。
+- 按[存储边界](paths.md)使用 CSV 和正文检索，派生视图应可从权威记录重建。
 
 ## 6. 反模式
 

@@ -78,7 +78,9 @@ def build_parser() -> argparse.ArgumentParser:
     resolve.add_argument("--name", help="Resolve a named knowledge base instead of the default")
     resolve.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
 
-    set_command = subparsers.add_parser("set", help="Register or update a knowledge-base path")
+    set_command = subparsers.add_parser(
+        "set", allow_abbrev=False, help="Register or update a knowledge-base path"
+    )
     set_command.add_argument("name", help="Short stable name, for example main or laboratory")
     set_command.add_argument("path", type=Path, help="Existing knowledge-base directory")
     set_command.add_argument(
@@ -116,7 +118,7 @@ def cmd_show(data: dict[str, Any], as_json: bool) -> int:
 
 
 def cmd_resolve(data: dict[str, Any], name: str | None, as_json: bool) -> int:
-    selected = name or data.get("default")
+    selected = validate_name(name) if name is not None else data.get("default")
     if not selected:
         payload = {
             "configured": False,
@@ -170,10 +172,12 @@ def cmd_set(data: dict[str, Any], name: str, root: Path, make_default: bool) -> 
             "Run init_kb.py first when creating a new knowledge base."
         )
     record = data["knowledge_bases"].get(clean_name, {})
+    if not make_default and clean_name == data.get("default") and record.get("path") != str(resolved):
+        raise ValueError("Changing the default knowledge-base path requires --default")
     record.update({"path": str(resolved), "updated_at": timestamp()})
     record.setdefault("configured_at", timestamp())
     data["knowledge_bases"][clean_name] = record
-    if make_default or not data.get("default"):
+    if make_default:
         data["default"] = clean_name
     save_config(data)
     print(f"Configured {clean_name}: {resolved}")

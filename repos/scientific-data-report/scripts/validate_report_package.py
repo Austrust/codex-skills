@@ -114,6 +114,8 @@ def load_manifest(v: Validation, package_dir: Path) -> dict:
     if not isinstance(data, dict):
         v.error("AUDIT_MANIFEST.json root must be an object")
         return {}
+    if not data:
+        v.error("AUDIT_MANIFEST.json cannot be an empty object")
     return data
 
 
@@ -351,7 +353,7 @@ def validate_manifest(v: Validation, manifest: dict) -> None:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("package_dir", help="Report package directory to validate.")
-    parser.add_argument("--allow-draft", action="store_true", help="Allow initialized templates with TODO placeholders.")
+    parser.add_argument("--allow-draft", action="store_true", help="Allow unfinished scaffolds before marking a report complete.")
     return parser
 
 
@@ -359,6 +361,8 @@ def main() -> int:
     args = build_parser().parse_args()
     package_dir = Path(args.package_dir)
     v = Validation(allow_draft=args.allow_draft)
+    print("Scope: package structure and recorded consistency only. This check does not verify "
+          "execution, rerun agreement, numerical accuracy or scientific validity.")
 
     if not package_dir.is_dir():
         print(f"ERROR: package directory not found: {package_dir}", file=sys.stderr)
@@ -371,7 +375,7 @@ def main() -> int:
     elif manifest:
         validate_files(v, package_dir)
         validate_manifest(v, manifest)
-    # Invalid JSON already produces an error in load_manifest.
+    # Invalid or empty manifests already produce an error in load_manifest.
 
     for warning in v.warnings:
         print(f"WARNING: {warning}")

@@ -29,10 +29,13 @@ content=content.replace(/<img\b[^>]*>/g,tag=>{
 });
 content=content.replace(/<a\b[^>]*href="([^"]*)"[^>]*>/g,(tag,href)=>{
  if(/^\s*(javascript|data|vbscript):/i.test(href))return '<a>';
- if(!/^[a-z][a-z0-9+.-]*:/i.test(href)&&!href.startsWith('#')){
-  const file=path.resolve(path.dirname(input),href.split('#')[0]);
+ if(!/^[a-z][a-z0-9+.-]*:/i.test(href)&&!href.startsWith('//')&&!href.startsWith('#')&&!href.startsWith('?')){
+  const [rawPath]=href.split(/[?#]/,1);
+  let localPath=rawPath.replace(/&amp;/g,'&');
+  try{localPath=decodeURIComponent(localPath)}catch{}
+  const file=path.resolve(path.dirname(input),localPath);
   const relative=path.relative(path.dirname(output),file).split(path.sep).map(encodeURIComponent).join('/');
-  return tag.replace(`href="${href}"`,`href="${relative}${href.includes('#')?'#'+href.split('#').slice(1).join('#'):''}"`);
+  return tag.replace(`href="${href}"`,()=>`href="${relative}${href.slice(rawPath.length)}"`);
  }
  return tag;
 });
@@ -41,4 +44,3 @@ const css=`*{box-sizing:border-box}html{scroll-behavior:smooth}body{margin:0;col
 const html=`<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${escape(title)}</title><style>${css}</style></head><body><aside><strong>${escape(title)}</strong><nav>${toc.map(t=>`<a href="#${t.id}">${t.label}</a>`).join('')}</nav><p style="font-size:12px">点击图片可放大。正文与图片可离线阅读。</p></aside><main>${content}</main><dialog aria-label="图片放大"><div class="bar"><span></span><button id="size">适配 / 原始大小</button><button id="close">关闭</button></div><div class="viewer"><img alt=""></div></dialog><script>const d=document.querySelector('dialog'),v=d.querySelector('.viewer'),big=v.querySelector('img');function show(el){big.src=el.src;big.alt=el.alt;d.querySelector('span').textContent=el.alt;v.classList.remove('original');d.showModal()}document.querySelectorAll('.guide-image').forEach(el=>{el.onclick=()=>show(el);el.onkeydown=e=>{if(e.key==='Enter')show(el)}});document.getElementById('close').onclick=()=>d.close();document.getElementById('size').onclick=()=>v.classList.toggle('original');</script></body></html>`;
 fs.writeFileSync(output,html,'utf8');
 console.log(JSON.stringify({output,embeddedImages:count,sections:toc.length,bytes:Buffer.byteLength(html)}));
-

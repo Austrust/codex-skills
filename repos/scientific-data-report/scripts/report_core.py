@@ -17,12 +17,12 @@ def report_template(task, language, mode, profile):
         "问题、数据来源、关键结果和单位；只保留读者需要的背景。",
         "输入路径/版本、关键参数及依据、实际执行证据。",
         "相关检查及实际结果；仅说明影响使用的缺口。",
-        "工作目录、命令、代码版本、必要环境；链接有用的产物。"
+        "工作目录、命令、代码版本和必要环境。链接产物，说明是否实际复跑及比对结果。"
     ] if zh else [
         "Question, data family, finding and units; essential context only.",
         "Input paths/version, consequential parameters and basis, actual execution evidence.",
         "Relevant checks and observed outcomes; material gaps only.",
-        "Working directory, command, code version, relevant environment; link useful outputs."
+        "Working directory, command, code version and environment. Link outputs and say whether a rerun was made and how results compared."
     ])
     status = "exploratory" if mode == "exploratory" else "partial"
     text = f"# {task}\n\n<!-- scientific-data-report profile={profile} -->\n\nAudit status: {status}\nReproducibility: not_assessed\n\n"
@@ -43,6 +43,20 @@ def manifest_template(package_dir, task, mode):
     }
 
 
+def has_report_body(visible):
+    """Look for content beyond navigation fields and Markdown scaffolding."""
+    lines = visible.splitlines()
+    for index, line in enumerate(lines):
+        line = line.strip()
+        if re.match(r"^(Audit status|Reproducibility):|^#{1,6}(?:\s|$)", line):
+            continue
+        if index + 1 < len(lines) and re.fullmatch(r"=+|-+", lines[index + 1].strip()):
+            continue  # Setext heading
+        if any(c.isalnum() for c in line):
+            return True
+    return False
+
+
 def validate_report(v, folder, manifest):
     report = folder / "REPORT.md"
     if not report.is_file():
@@ -51,15 +65,21 @@ def validate_report(v, folder, manifest):
     text = report.read_text(encoding="utf-8-sig")
     if not text.strip():
         v.error("REPORT.md is empty")
-    if re.search(r"\b(TODO|TBD|FILL_ME)\b", text, re.I):
-        (v.warn if v.allow_draft else v.error)("REPORT.md contains unfinished template text")
+    visible = re.sub(r"<!--.*?-->", "", text, flags=re.S)
     fields = {}
     for field, choices in [("Audit status", STATUSES), ("Reproducibility", REPRO)]:
-        match = re.search(r"^" + field + r":\s*(\S+)\s*$", text, re.M)
+        match = re.search(r"^" + field + r":[ \t]*(\S+)[ \t]*$", visible, re.M)
         fields[field] = match.group(1) if match else None
         if fields[field] not in choices:
             v.error(f"REPORT.md has missing or invalid {field}")
-    if fields["Audit status"] == "complete" and fields["Reproducibility"] != "reproducible":
+    report_complete = fields["Audit status"] == "complete"
+    unfinished = v.warn if v.allow_draft and not report_complete else v.error
+    if re.search(r"\b(TODO|TBD|FILL_ME)\b", text, re.I):
+        unfinished("REPORT.md contains unfinished template text")
+    if not has_report_body(visible):
+        unfinished("REPORT.md needs a report body beyond status fields and headings. "
+                   "Describe the result or blocker and supporting evidence.")
+    if report_complete and fields["Reproducibility"] != "reproducible":
         v.error("complete report requires a usable rerun procedure and reproducible status")
     if "profile=audited" in text and not manifest:
         v.error("audited report requires AUDIT_MANIFEST.json")
@@ -169,5 +189,5 @@ def validate_report(v, folder, manifest):
             for child in value:
                 walk(child)
         elif isinstance(value, str) and re.search(r"\b(TODO|TBD|FILL_ME)\b", value, re.I):
-            (v.warn if v.allow_draft else v.error)("manifest contains unfinished template text")
+            unfinished("manifest contains unfinished template text")
     walk(manifest)

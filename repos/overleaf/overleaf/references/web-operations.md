@@ -5,7 +5,7 @@ cookie session. It was derived from a successfully verified CE+
 `6.3.0-ext-v5.1` / Overleaf 6.3.0 workflow. These routes are internal APIs,
 not a promised public contract. Prefer this non-browser route for a required
 server build or source ZIP export on a compatible instance with web credentials.
-Use local compilation for ordinary source checks and native Git for source
+Use an approved build environment for compilation and native Git for source
 synchronization and verification. The helper does not apply to Cloud SSO or an
 unverified instance; browser use is a fallback only if a required operation
 cannot be completed through a compatible non-browser route.
@@ -22,7 +22,7 @@ a committed file. This is the **web password**, separate from the Git token.
 No cookie, token, or password is saved. Existing output files are protected;
 use `--overwrite` only when replacing the chosen output is intended.
 
-If only a Git token is available, finish the authorized Git work and local build.
+If only a Git token is available, finish the authorized Git work and permitted checks.
 Obtain web authentication or use an allowed browser fallback only when server
 verification is required. Do not turn an optional server check into a browser
 visit or assume that the Git token is also a web password.

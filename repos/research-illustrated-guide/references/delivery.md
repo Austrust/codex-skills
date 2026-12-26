@@ -16,7 +16,7 @@
 
 ## 阅读版生成器
 
-`scripts/build_reader.mjs` 使用 Node.js 和 `marked`。优先通过环境提供的依赖发现工具寻找运行时；Codex 桌面可用 `load_workspace_dependencies`，其他环境使用已安装运行时。脚本不安装依赖，不联网下载图片。
+`scripts/build_reader.mjs` 使用 Node.js 和 `marked`。使用 Node.js 24.22.3 与 `marked` 16.4.2 测试过中文目录、表格、本地图片嵌入和相对链接。其他组合先用小样例验证。优先复用现有依赖，脚本不安装依赖，不联网下载图片。
 
 ```text
 node <skill>/scripts/build_reader.mjs <guide.md> <guide.html> --modules <node_modules目录>

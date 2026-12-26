@@ -6,9 +6,10 @@ description: Read, edit, and synchronize existing Overleaf projects through nati
 # Overleaf
 
 Default to native Git for project source discovery, reads, edits, synchronization,
-and source verification. Check builds locally first; use a compatible server
-helper when server compilation is needed. Browser automation is a fallback,
-not a prerequisite. Honor the user's tool preference and distinguish source
+and source verification. Check the storage policy before running Git. Use a
+permitted working copy outside restricted sync mounts. Use a compatible server
+helper when server compilation is needed. Browser automation is a fallback.
+Honor the user's tool preference and distinguish source
 synchronization, local compilation, and server compilation in the result.
 
 ## Establish the target
@@ -31,9 +32,15 @@ synchronization, local compilation, and server compilation in the result.
    source state before editing; preserve local changes and integrate deliberately.
 2. Discover the actual remote default branch. Current clones commonly use
    `main`; older ones can use `master`. Overleaf supports one project branch.
-3. Make the requested source changes, preserving root document, compiler,
+3. Check staged and unstaged changes and all commits ahead of the fetched tip.
+   If any are unrelated, start a separate clone at the verified remote tip and
+   transfer only the intended edits. Leave the original index and history intact.
+   Make the requested source changes, preserving root document, compiler,
    bibliography configuration, figures, and applicable project instructions.
-4. Review and commit the intended files, then push to the discovered branch
+4. Review the entire index before committing and every outgoing commit before
+   pushing, including paths outside the request. Follow the isolation and
+   verification steps in [Git workflow](references/git-workflow.md).
+   Push the reviewed commit to the discovered branch
    when project synchronization is within the user's request. Existing
    authorization persists; do not introduce an extra approval for every push.
 5. Fetch after pushing and verify the intended files in the remote branch using
@@ -48,8 +55,12 @@ sync pass.
 
 ## Compile and obtain outputs
 
-1. For ordinary source edits, use local `latexmk` or an available LaTeX compiler
-   to validate the document. Determine the root and compiler from project source,
+1. For a required build, first inspect project configuration, including
+   `.latexmkrc`, `latexmkrc`, custom commands and shell escape requirements.
+   Do not execute untrusted build hooks. Choose an authorized, appropriately
+   isolated host within the machine's workload limits. Reserve local `latexmk`
+   for trusted, lightweight builds where permitted. Use an approved remote
+   worker for heavy builds. Determine the root and compiler from project source,
    configuration, and confirmed context. Chinese `ctex` projects commonly use
    XeLaTeX; preserve a working engine. A local engine choice does not change the
    stored Overleaf compiler setting. For a source-only request, Git verification
@@ -64,8 +75,8 @@ sync pass.
    not apply to Cloud SSO or arbitrary instances without verification.
 3. If the helper cannot handle a required server operation, use the narrow
    browser fallback below. When server verification is optional and only Git
-   credentials are available, finish Git synchronization and the local build;
-   report the server build as unverified rather than opening a browser by default.
+   credentials are available, finish the authorized Git work and any permitted
+   checks. Report server compilation as unverified.
 
 A local build proves only local compilation. Git does not include compiled PDFs
 and cannot trigger a server build by itself.

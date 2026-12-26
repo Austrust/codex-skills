@@ -1,6 +1,6 @@
 interface:
   display_name: "Overleaf"
-  short_description: "以 Git 同步 Overleaf 源码，优先本地编译，按需验证服务器构建"
-  default_prompt: "使用 $overleaf 通过 Git 修改并同步指定项目，先本地编译，按需验证服务器构建。"
+  short_description: "按范围同步 Overleaf 源码，隔离无关改动，按需验证编译结果"
+  default_prompt: "使用 $overleaf 通过 Git 修改并同步指定项目，核对所有待推送的变更，按需在获准的环境验证编译结果。"
 policy:
   allow_implicit_invocation: true

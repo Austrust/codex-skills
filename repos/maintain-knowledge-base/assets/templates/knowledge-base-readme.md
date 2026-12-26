@@ -1,6 +1,6 @@
 # {{KB_NAME}}
 
-这是科研与事务处理的长期本地知识库。本页只做导航，不写状态、日期、待办或数量；导航格式与预算遵循 `research-readme-index` 的 Knowledge-Base Navigation 规范，状态与数量以 `catalog/` 为准。
+这是科研与事务处理的长期本地知识库。本页只做导航。对象和项目的状态见中央登记表，知识条目的状态见条目正文的元数据。
 
 ## 入口
 
@@ -12,12 +12,8 @@
 - [待整理内容](inbox/)：尚未判定价值的捕获
 - [归档](archive/)：只读历史
 
-## 最近变更
-
-由导航维护轮次从条目 `updated_at` 派生最近 5 条，滚动覆盖，不保留历史。
-
 ## 维护
 
-- 库内约定：[AGENTS.md](AGENTS.md)
+- [类型与关系词表](catalog/vocabulary.md)
 - 写入、检索与审计流程：`maintain-knowledge-base` 技能
 - 本页导航规范：`research-readme-index`

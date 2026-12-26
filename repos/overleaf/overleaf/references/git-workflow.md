@@ -30,7 +30,7 @@ Use a fresh destination that does not contain someone else's files:
 ```sh
 git clone <copied-git-url> <project-directory>
 git -C <project-directory> status --short --branch
-git -C <project-directory> remote -v
+git -C <project-directory> remote
 git -C <project-directory> ls-remote --symref origin HEAD
 ```
 
@@ -41,7 +41,10 @@ the ambiguity before pushing.
 
 ## Existing checkout
 
-Read applicable project instructions, `git status`, remotes, and diffs first.
+Check local Git/storage restrictions before accessing a checkout. Read applicable
+project instructions, `git status`, remotes, and diffs first. Verify the fetch
+and push endpoints match the intended project. Redact any embedded credentials.
+Use a fresh clone if there are multiple push targets or mirror settings.
 If `origin` is GitHub/Gitea, keep it and add a named remote such as `overleaf`
 only after confirming the project URL. Do not replace an unrelated remote.
 
@@ -62,23 +65,67 @@ possible:
 git pull --ff-only <overleaf-remote> <remote-branch>
 ```
 
-If local changes or divergent commits prevent this, inspect the difference and
-preserve the work before choosing a merge, rebase, or an isolated checkout.
-Do not automatically stash a user's files, reset, clean, or overwrite them.
+## Isolate unrelated work before editing
+
+After fetching, set `remote` and `branch` to the verified names. Inspect the
+complete index and outgoing history, even after a successful fast-forward.
+
+```sh
+base=$(git rev-parse --verify "refs/remotes/$remote/$branch^{commit}") || exit 1
+git status --short --branch
+git diff --cached --name-status
+git diff --name-status
+git log --oneline --name-status "$base..HEAD"
+```
+
+With unrelated staged files, mixed edits, unexpected commits or divergent
+history, leave the checkout untouched. Clone the verified Overleaf URL to a
+fresh local directory outside sync mounts. Recheck the branch, use `origin`
+in the new clone, and recompute `base`. Reapply only the requested hunks to
+that revision. Never copy an entire mixed file or merge the development branch
+just to publish one change. Do not stash, reset, clean or amend the user's work.
+If edits overlap and the correct text is ambiguous, ask about those edits only.
 
 ## Review, publish, and verify
 
+For example, to publish only `main.tex` from a clean baseline, inspect the
+following results before committing. Stop if the index contains any other
+change. A path-limited `git add` does not clear previously staged files.
+
 ```sh
-git diff --check
-git diff -- <intended-files>
-git add -- <intended-files>
+git diff -- main.tex
+git add -- main.tex
+git diff --cached --check
 git diff --cached
-git commit -m "<concrete requested change>"
-git push <overleaf-remote> HEAD:refs/heads/<remote-branch>
-git fetch <overleaf-remote>
 ```
 
-If nothing changed, do not manufacture a commit. Stage only the intended
+If nothing changed, do not manufacture a commit. Otherwise commit the reviewed
+change, then review the whole range including each intermediate commit. A clean
+final diff can hide a private file added and later removed.
+
+```sh
+git commit -m "Revise the main document"
+tip=$(git rev-parse HEAD) || exit 1
+git log --oneline --name-status "$base..$tip"
+git diff --check "$base" "$tip"
+git diff "$base" "$tip"
+```
+
+Publish only after that review, with authorization to sync. Recheck the remote
+tip. If it moved, reconcile first and repeat the review. Disable automatic tag
+following and push only the inspected commit. Check each intended remote path.
+
+```sh
+git fetch "$remote" "refs/heads/$branch" || exit 1
+test "$(git rev-parse FETCH_HEAD)" = "$base" || exit 1
+git -c push.followTags=false push "$remote" "$tip:refs/heads/$branch" || exit 1
+git fetch "$remote" "refs/heads/$branch" || exit 1
+git diff --exit-code "$tip" FETCH_HEAD -- main.tex
+```
+
+If the push outcome is uncertain, fetch and inspect before retrying. When
+using a separate clone, also check that the original staged changes and HEAD
+are intact. Report which checkout contains the published work. Stage only intended
 files. Keep generated build artifacts out unless the project actually tracks
 them. Fetch the remote and verify the intended files with Git, for example
 `git show <remote>/<branch>:<path>` or a scoped diff against the pushed commit.

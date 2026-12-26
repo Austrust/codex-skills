@@ -1,8 +1,7 @@
 #!/usr/bin/env python3
 """Read-only inventory for research-folder-organizer.
 
-The script scans a research project folder and writes dry-run reports. It does
-not move, delete, stage, commit, install, or rebuild anything.
+Print reports by default. Only --out creates files. Never run Git or move inputs.
 """
 
 from __future__ import annotations
@@ -11,8 +10,9 @@ import argparse
 import fnmatch
 import json
 import os
-import subprocess
-from collections import Counter, defaultdict
+import re
+import sys
+from collections import Counter, deque
 from dataclasses import asdict, dataclass
 from datetime import datetime
 from pathlib import Path
@@ -149,11 +149,67 @@ def rel(path: Path, root: Path) -> str:
     return "." if str(value) == "." else value.as_posix()
 
 
+# Keep these path checks identical in the three independently installed scanners.
+def seadrive_roots() -> set[Path]:
+    """Identify SeaDrive and Linux bind aliases without querying the mounts."""
+    roots = {Path.home().resolve() / "SeaDrive"}
+    if sys.platform.startswith("linux"):
+        mounts = []
+        devices = set()
+        with open("/proc/self/mountinfo", encoding="utf-8", errors="surrogateescape") as info:
+            for line in info:
+                before, after = line.split(" - ", 1)
+                device, _, target = before.split()[2:5]
+                fs, source = after.split()[:2]
+                mount = Path(re.sub(r"\\([0-7]{3})", lambda m: chr(int(m[1], 8)), target))
+                mounts.append((device, mount))
+                if mount in roots or "seadrive" in (fs + " " + source).lower():
+                    devices.add(device)
+        roots.update(mount for device, mount in mounts if device in devices)
+    return roots
+
+
+def is_link(path: Path) -> bool:
+    return path.is_symlink() or (hasattr(path, "is_junction") and path.is_junction())
+
+
+def checked_path(value: str, blocked: set[Path]) -> Path:
+    """Resolve explicit paths one link at a time, stopping before a blocked mount."""
+    if not value:
+        raise ValueError("Expected a non-empty path")
+    path = Path(value).expanduser().absolute()
+    current = Path(path.anchor)
+    pending = deque(path.parts[1:])
+    links = 0
+    while pending:
+        part = pending.popleft()
+        if part == "..":
+            current = current.parent
+            continue
+        child = current / part
+        if child in blocked:
+            raise ValueError(f"SeaDrive is excluded from scanning: {child}")
+        if is_link(child):
+            links += 1
+            if links > 40:
+                raise ValueError(f"Too many symbolic links: {value}")
+            target = child.readlink()
+            if target.is_absolute():
+                current = Path(target.anchor)
+                target = target.relative_to(current)
+            pending.extendleft(reversed(target.parts))
+        else:
+            current = child
+    return current
+
+
+def excluded(path: Path, blocked: set[Path]) -> bool:
+    return path in blocked or is_link(path)
+
+
 def safe_read(path: Path, limit: int = 200_000) -> str:
-    try:
-        data = path.read_bytes()[:limit]
-    except OSError:
-        return ""
+    with path.open("rb") as stream:
+        data = stream.read(limit)
     for encoding in ("utf-8-sig", "utf-8", "gb18030", "latin-1"):
         try:
             return data.decode(encoding, errors="ignore")
@@ -162,21 +218,17 @@ def safe_read(path: Path, limit: int = 200_000) -> str:
     return ""
 
 
-def load_project_config(root: Path) -> dict:
+def load_project_config(root: Path, blocked: set[Path]) -> dict:
     files = {}
-    for name in CONFIG_NAMES:
-        path = root / name
-        if path.exists() and path.is_file():
-            files[name] = safe_read(path)
-
-    readmes = sorted(root.glob("README*"))
-    for path in readmes:
-        if path.is_file() and path.name not in files:
+    for path in root.iterdir():
+        if path.name not in CONFIG_NAMES and not path.name.startswith("README"):
+            continue
+        if not excluded(path, blocked) and path.is_file():
             files[path.name] = safe_read(path)
 
     config_text = "\n".join(files.values()).lower()
     venv_required = ".venv" in config_text and "python" in config_text
-    has_git = (root / ".git").exists()
+    has_git = not excluded(root / ".git", blocked) and (root / ".git").exists()
 
     ignore_patterns = []
     for name in (".gitignore",):
@@ -200,27 +252,6 @@ def detect_language(root: Path, files: dict[str, str]) -> str:
     cjk = sum(1 for ch in sample if "\u4e00" <= ch <= "\u9fff")
     ascii_letters = sum(1 for ch in sample if ch.isascii() and ch.isalpha())
     return "zh" if cjk >= max(8, ascii_letters // 15) else "en"
-
-
-def git_status(root: Path) -> dict:
-    if not (root / ".git").exists():
-        return {"is_repo": False, "status_short": [], "error": None}
-    try:
-        proc = subprocess.run(
-            ["git", "status", "--short"],
-            cwd=str(root),
-            text=True,
-            capture_output=True,
-            check=False,
-            timeout=20,
-        )
-    except Exception as exc:  # pragma: no cover - defensive for unusual hosts
-        return {"is_repo": True, "status_short": [], "error": str(exc)}
-    return {
-        "is_repo": True,
-        "status_short": proc.stdout.splitlines(),
-        "error": proc.stderr.strip() or None,
-    }
 
 
 def match_patterns(path: str, patterns: Iterable[str]) -> list[str]:
@@ -275,7 +306,7 @@ def classify(path: str, kind: str, config: dict) -> tuple[str, list[str]]:
     return "supporting_evidence", reasons
 
 
-def scan_tree(root: Path, config: dict) -> dict:
+def scan_tree(root: Path, config: dict, blocked: set[Path]) -> dict:
     top_entries: list[EntrySummary] = []
     ext_counter: Counter[str] = Counter()
     lifecycle_counter: Counter[str] = Counter()
@@ -285,12 +316,16 @@ def scan_tree(root: Path, config: dict) -> dict:
     total_files = 0
     total_dirs = 0
     total_bytes = 0
-    errors: list[str] = []
+    skipped: list[str] = []
 
     for child in sorted(root.iterdir(), key=lambda p: p.name.lower()):
-        if child.name == "_organizer":
+        if child.name == "_organizer" or excluded(child, blocked):
+            skipped.append(rel(child, root))
             continue
-        summary = summarize_entry(child, root, config)
+        summary = summarize_entry(child, root, config, blocked, skipped, ext_counter)
+        total_dirs += summary.dirs + int(summary.kind == "dir")
+        total_files += summary.files
+        total_bytes += summary.bytes
         top_entries.append(summary)
         lifecycle_counter[summary.lifecycle] += 1
         if summary.lifecycle == "protected_data":
@@ -299,24 +334,6 @@ def scan_tree(root: Path, config: dict) -> dict:
             archive_examples.append({"path": summary.path, "reasons": summary.reasons})
         elif summary.lifecycle == "cache_or_temp":
             cache_examples.append({"path": summary.path, "reasons": summary.reasons})
-
-    for current, dirs, files in os.walk(root, topdown=True, followlinks=False):
-        current_path = Path(current)
-        rel_current = rel(current_path, root)
-        if rel_current.startswith("_organizer"):
-            dirs[:] = []
-            continue
-        total_dirs += len(dirs)
-        for filename in files:
-            path = current_path / filename
-            try:
-                stat = path.stat()
-            except OSError as exc:
-                errors.append(f"{rel(path, root)}: {exc}")
-                continue
-            total_files += 1
-            total_bytes += stat.st_size
-            ext_counter[path.suffix.lower() or "[no extension]"] += 1
 
     return {
         "totals": {
@@ -330,32 +347,34 @@ def scan_tree(root: Path, config: dict) -> dict:
         "protected_examples": protected_examples[:20],
         "archive_examples": archive_examples[:20],
         "cache_examples": cache_examples[:20],
-        "task_readme_audit": scan_task_readmes(root),
-        "errors": errors[:50],
+        "task_readme_audit": scan_task_readmes(root, blocked),
+        "skipped": skipped,
+        "errors": [],
     }
 
 
-def scan_task_readmes(root: Path) -> list[dict]:
+def scan_task_readmes(root: Path, blocked: set[Path]) -> list[dict]:
     tasks_root = root / "10_tasks"
-    if not tasks_root.exists() or not tasks_root.is_dir():
+    if excluded(tasks_root, blocked) or not tasks_root.is_dir():
         return []
 
     rows = []
     for task_dir in sorted(tasks_root.iterdir(), key=lambda p: p.name.lower()):
-        if not task_dir.is_dir() or not task_dir.name.startswith("T"):
+        if not task_dir.name.startswith("T") or excluded(task_dir, blocked) or not task_dir.is_dir():
             continue
         readme_path = task_dir / "README.md"
-        readme_text = safe_read(readme_path) if readme_path.exists() else ""
+        has_readme = not excluded(readme_path, blocked) and readme_path.is_file()
+        readme_text = safe_read(readme_path) if has_readme else ""
         runs_root = task_dir / "runs"
         runs = []
-        if runs_root.exists() and runs_root.is_dir():
-            runs = sorted([p.name for p in runs_root.iterdir() if p.is_dir()])
+        if not excluded(runs_root, blocked) and runs_root.is_dir():
+            runs = sorted(p.name for p in runs_root.iterdir() if not excluded(p, blocked) and p.is_dir())
         documented_runs = [run for run in runs if run in readme_text]
         missing_runs = [run for run in runs if run not in readme_text]
         rows.append(
             {
                 "task": rel(task_dir, root),
-                "has_readme": readme_path.exists(),
+                "has_readme": has_readme,
                 "runs": len(runs),
                 "runs_documented_by_name": len(documented_runs),
                 "missing_run_mentions": missing_runs[:8],
@@ -364,58 +383,40 @@ def scan_task_readmes(root: Path) -> list[dict]:
     return rows
 
 
-def summarize_entry(path: Path, root: Path, config: dict) -> EntrySummary:
+def summarize_entry(path: Path, root: Path, config: dict, blocked: set[Path],
+                    skipped: list[str], ext_counter: Counter) -> EntrySummary:
     path_rel = rel(path, root)
-    lifecycle, reasons = classify(path_rel, "dir" if path.is_dir() else "file", config)
-    if path.is_file():
-        try:
-            stat = path.stat()
-            modified = datetime.fromtimestamp(stat.st_mtime).isoformat(timespec="seconds")
-            size = stat.st_size
-        except OSError:
-            modified = None
-            size = 0
-        return EntrySummary(
-            path=path_rel,
-            kind="file",
-            files=1,
-            dirs=0,
-            bytes=size,
-            ext_counts={path.suffix.lower() or "[no extension]": 1},
-            last_modified=modified,
-            lifecycle=lifecycle,
-            reasons=reasons,
-        )
-
-    files = 0
-    dirs_count = 0
-    bytes_total = 0
+    kind = "dir" if path.is_dir() else "file"
+    lifecycle, reasons = classify(path_rel, kind, config)
+    summary = EntrySummary(path=path_rel, kind=kind, lifecycle=lifecycle, reasons=reasons)
     ext_counts: Counter[str] = Counter()
     newest = None
-    for current, dirs, filenames in os.walk(path, topdown=True, followlinks=False):
-        dirs_count += len(dirs)
-        for filename in filenames:
-            file_path = Path(current) / filename
-            try:
-                stat = file_path.stat()
-            except OSError:
+    pending = [path]
+    while pending:
+        entry = pending.pop()
+        if excluded(entry, blocked):
+            skipped.append(rel(entry, root))
+            continue
+        if entry.is_dir():
+            if entry != path:
+                summary.dirs += 1
+            name = entry.name.lower()
+            if (name in PROTECTED_DIR_NAMES or name in CACHE_NAMES or
+                    name.startswith("dataset") or entry.suffix.lower() in PROTECTED_EXTS):
+                skipped.append(rel(entry, root))
                 continue
-            files += 1
-            bytes_total += stat.st_size
-            ext_counts[file_path.suffix.lower() or "[no extension]"] += 1
-            newest = stat.st_mtime if newest is None else max(newest, stat.st_mtime)
-    modified = datetime.fromtimestamp(newest).isoformat(timespec="seconds") if newest else None
-    return EntrySummary(
-        path=path_rel,
-        kind="dir",
-        files=files,
-        dirs=dirs_count,
-        bytes=bytes_total,
-        ext_counts=dict(ext_counts.most_common(12)),
-        last_modified=modified,
-        lifecycle=lifecycle,
-        reasons=reasons,
-    )
+            pending.extend(entry.iterdir())
+            continue
+        stat = entry.stat()
+        summary.files += 1
+        summary.bytes += stat.st_size
+        ext_counts[entry.suffix.lower() or "[no extension]"] += 1
+        newest = stat.st_mtime if newest is None else max(newest, stat.st_mtime)
+    ext_counter.update(ext_counts)
+    summary.ext_counts = dict(ext_counts.most_common(12))
+    if newest is not None:
+        summary.last_modified = datetime.fromtimestamp(newest).isoformat(timespec="seconds")
+    return summary
 
 
 def human_size(num: int) -> str:
@@ -427,16 +428,11 @@ def human_size(num: int) -> str:
     return f"{num} B"
 
 
-def write_json(path: Path, data: dict) -> None:
-    path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
-
-
-def write_report(path: Path, data: dict) -> None:
+def render_report(data: dict) -> str:
     lines = []
     root = data["root"]
     scan = data["scan"]
     config = data["project_config"]
-    git = data["git"]
     lines.append("# Research Folder Organizer Inventory")
     lines.append("")
     lines.append(f"- Root: `{root}`")
@@ -445,11 +441,10 @@ def write_report(path: Path, data: dict) -> None:
     lines.append(f"- Project language: `{config['language']}`")
     lines.append(f"- Config files found: {', '.join(config['files_found']) or 'none'}")
     lines.append(f"- Project venv required: `{config['project_venv_required']}`")
-    lines.append(f"- Git repo: `{git['is_repo']}`")
-    if git["status_short"]:
-        lines.append(f"- Dirty worktree entries: `{len(git['status_short'])}`")
-    if git.get("error"):
-        lines.append(f"- Git status error: `{git['error']}`")
+    lines.append(f"- Local `.git` entry found: `{config['has_git']}`. Git status was not checked.")
+    if scan["skipped"]:
+        lines.append(f"- Totals exclude contents of {len(scan['skipped'])} skipped entries. "
+                     "See `scan.skipped` in JSON for paths.")
     lines.append("")
     lines.append("## Totals")
     lines.append("")
@@ -508,23 +503,13 @@ def write_report(path: Path, data: dict) -> None:
     for item in scan["cache_examples"] or [{"path": "none", "reasons": []}]:
         lines.append(f"- `{item['path']}`: {'; '.join(item.get('reasons') or [])}")
     lines.append("")
-    lines.append("## Git Status Snapshot")
-    lines.append("")
-    if git["status_short"]:
-        lines.extend(f"- `{line}`" for line in git["status_short"][:80])
-        if len(git["status_short"]) > 80:
-            lines.append(f"- ... {len(git['status_short']) - 80} more")
-    else:
-        lines.append("- Clean or not a Git repo.")
-    lines.append("")
     lines.append("## Safety Note")
     lines.append("")
     lines.append("This report is a dry-run inventory. It did not move, delete, stage, commit, install, or rebuild anything.")
-    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return "\n".join(lines) + "\n"
 
 
-def write_batches(path: Path, data: dict) -> None:
-    config = data["project_config"]
+def render_batches(data: dict) -> str:
     scan = data["scan"]
     lines = [
         "# Proposed Organizer Batches",
@@ -534,7 +519,7 @@ def write_batches(path: Path, data: dict) -> None:
         "## Batch 1: Entry Points And Indexes",
         "",
         "- Update affected task READMEs in the existing layout; numbered task folders are optional.",
-        "- Explain affected tasks and runs concisely; scope README updates to the requested work.",
+        "- Link to authoritative status and version records from the affected navigation entries.",
         "- Preserve existing README language and structure; maintain navigation within the authorized scope.",
         "- Add a separate inventory index or execution record only when it serves the requested migration.",
         "",
@@ -569,29 +554,31 @@ def write_batches(path: Path, data: dict) -> None:
             "",
             "## Batch 4: Git",
             "",
+            "- Use Git only in an eligible local checkout outside synchronized storage.",
             "- Stage or commit only when requested, and include only the authorized organizer changes.",
             "- Do not include unrelated dirty worktree changes.",
             "- Do not update or stage unknown generated-tool outputs as part of this organizer workflow.",
         ]
     )
-    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return "\n".join(lines) + "\n"
 
 
-def build_inventory(root: Path) -> dict:
-    config = load_project_config(root)
+def build_inventory(root: Path, blocked: set[Path]) -> dict:
+    config = load_project_config(root, blocked)
     return {
         "root": str(root),
         "generated_at": datetime.now().isoformat(timespec="seconds"),
         "project_config": config,
-        "git": git_status(root),
-        "scan": scan_tree(root, config),
+        "git": {"is_repo": config["has_git"], "checked": False, "status_short": [], "error": None},
+        "scan": scan_tree(root, config, blocked),
     }
 
 
 def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Read-only research project folder inventory.")
+    parser = argparse.ArgumentParser(description="Preview a research folder inventory on stdout.",
+                                     allow_abbrev=False)
     parser.add_argument("--root", required=True, help="Project root to scan.")
-    parser.add_argument("--out", help="Output directory. Defaults to <root>/_organizer.")
+    parser.add_argument("--out", help="Save reports in this directory without overwriting existing paths.")
     parser.add_argument("--format", choices=("json", "md", "both"), default="both")
     parser.add_argument("--dry-run", action="store_true", help="Required. The script is report-only.")
     return parser.parse_args()
@@ -601,18 +588,33 @@ def main() -> int:
     args = parse_args()
     if not args.dry_run:
         raise SystemExit("inventory.py only supports --dry-run in this version.")
-    root = Path(args.root).resolve()
-    if not root.exists() or not root.is_dir():
-        raise SystemExit(f"Root is not a directory: {root}")
-    out = Path(args.out).resolve() if args.out else root / "_organizer"
-    out.mkdir(parents=True, exist_ok=True)
+    try:
+        blocked = seadrive_roots()
+        root = checked_path(args.root, blocked)
+        if not root.is_dir():
+            raise ValueError(f"Root is not a directory: {root}")
+        out = checked_path(args.out, blocked) if args.out is not None else None
+        data = build_inventory(root, blocked)
+        reports = {}
+        if args.format in ("json", "both"):
+            reports["inventory.json"] = json.dumps(data, ensure_ascii=False, indent=2) + "\n"
+        if args.format in ("md", "both"):
+            reports["inventory_report.md"] = render_report(data)
+            reports["proposed_batches.md"] = render_batches(data)
+        if out is None:
+            sys.stdout.write("\n".join(reports.values()))
+            return 0
 
-    data = build_inventory(root)
-    if args.format in ("json", "both"):
-        write_json(out / "inventory.json", data)
-    if args.format in ("md", "both"):
-        write_report(out / "inventory_report.md", data)
-        write_batches(out / "proposed_batches.md", data)
+        for name in reports:
+            target = out / name
+            if target in blocked or os.path.lexists(target):
+                raise ValueError(f"Refusing to overwrite {target}. Choose another --out directory.")
+        out.mkdir(parents=True, exist_ok=True)
+        for name, text in reports.items():
+            with (out / name).open("x", encoding="utf-8") as stream:
+                stream.write(text)
+    except (OSError, ValueError) as exc:
+        raise SystemExit(f"Inventory failed: {exc}") from exc
     print(f"Wrote dry-run inventory to {out}")
     return 0
 

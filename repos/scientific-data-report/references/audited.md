@@ -12,8 +12,8 @@ The manifest owns detailed lineage; the report explains the result and links to 
 - inputs: entries with id, path, identity (hash, stable dataset version, or documented fallback). Include relevant metadata and provenance. Explain unavailable identity in limitations; it prevents complete status.
 - steps: id, inputs (input IDs), method, parameters (object, empty only when none apply), method_basis, evidence_type. Include consequential assumptions, verification, and risks only where informative.
 - outputs: id, path (absolute or package-relative), evidence_type, derived_from_inputs and derived_from_steps. Include captions/units for figures and purpose for other outputs.
-- checks: objects with check and result; record actual observations, not unchecked boilerplate.
-- reproduction: working_directory, procedure, code_identity, environment. Use concrete values or links to authoritative records; include seeds when relevant.
+- checks: objects with check and result. For an actual rerun comparison, identify the baseline and rerun, criterion, measured difference and outcome. Reference the evidence here and summarize the outcome in the report.
+- reproduction: working_directory, procedure, code_identity, environment. Use concrete values or links to authoritative records and include seeds when relevant. These fields document rerun readiness. A claim of agreement requires a separate comparison.
 - limitations: material gaps or blockers, with affected outputs/claims. Empty list is valid.
 - draft: true on initialization; set false after completing records.
 

@@ -4,14 +4,70 @@
 from __future__ import annotations
 
 import argparse
+from collections import deque
 import csv
 from dataclasses import asdict, dataclass
 from datetime import date, timedelta
+from functools import lru_cache
 import json
 from pathlib import Path
 import re
 import sys
 from typing import Iterable
+
+
+# Keep these path checks identical in the three independently installed scanners.
+def seadrive_roots() -> set[Path]:
+    """Identify SeaDrive and Linux bind aliases without querying the mounts."""
+    roots = {Path.home().resolve() / "SeaDrive"}
+    if sys.platform.startswith("linux"):
+        mounts = []
+        devices = set()
+        with open("/proc/self/mountinfo", encoding="utf-8", errors="surrogateescape") as info:
+            for line in info:
+                before, after = line.split(" - ", 1)
+                device, _, target = before.split()[2:5]
+                fs, source = after.split()[:2]
+                mount = Path(re.sub(r"\\([0-7]{3})", lambda m: chr(int(m[1], 8)), target))
+                mounts.append((device, mount))
+                if mount in roots or "seadrive" in (fs + " " + source).lower():
+                    devices.add(device)
+        roots.update(mount for device, mount in mounts if device in devices)
+    return roots
+
+
+def is_link(path: Path) -> bool:
+    return path.is_symlink() or (hasattr(path, "is_junction") and path.is_junction())
+
+
+def checked_path(value: str, blocked: set[Path]) -> Path:
+    """Resolve explicit paths one link at a time, stopping before a blocked mount."""
+    if not value:
+        raise ValueError("Expected a non-empty path")
+    path = Path(value).expanduser().absolute()
+    current = Path(path.anchor)
+    pending = deque(path.parts[1:])
+    links = 0
+    while pending:
+        part = pending.popleft()
+        if part == "..":
+            current = current.parent
+            continue
+        child = current / part
+        if child in blocked:
+            raise ValueError(f"SeaDrive is excluded from scanning: {child}")
+        if is_link(child):
+            links += 1
+            if links > 40:
+                raise ValueError(f"Too many symbolic links: {value}")
+            target = child.readlink()
+            if target.is_absolute():
+                current = Path(target.anchor)
+                target = target.relative_to(current)
+            pending.extendleft(reversed(target.parts))
+        else:
+            current = child
+    return current
 
 
 ID_PATTERN = re.compile(r"^[A-Z][A-Z0-9]*(?:-[A-Z0-9]+)+$")
@@ -40,7 +96,6 @@ PROSE_PUNCTUATION = "、；，。（）【】《》"
 
 REQUIRED_PATHS = (
     "README.md",
-    "AGENTS.md",
     "catalog/entities.csv",
     "catalog/projects.csv",
     "catalog/relations.csv",
@@ -192,7 +247,10 @@ def valid_relative_path(root: Path, value: str) -> tuple[bool, str]:
     candidate = Path(value)
     if candidate.is_absolute():
         return False, "Path must be relative to the knowledge-base root"
-    resolved = (root / candidate).resolve(strict=False)
+    try:
+        resolved = checked_path(str(root / candidate), scan_roots())
+    except (OSError, ValueError) as exc:
+        return False, str(exc)
     try:
         resolved.relative_to(root.resolve(strict=False))
     except ValueError:
@@ -238,12 +296,22 @@ def parse_frontmatter(path: Path) -> dict[str, str] | None:
     return None
 
 
+scan_roots = lru_cache(maxsize=1)(seadrive_roots)
+
+
+def markdown_files(root: Path) -> Iterable[Path]:
+    # Recursive roots were checked for nested mounts before discovery.
+    for path in root.rglob("*.md"):
+        if not is_link(path) and path.is_file():
+            yield path
+
+
 def check_markdown(
     root: Path, issues: list[Issue], entity_ids: dict[str, dict[str, str]]
 ) -> None:
     knowledge_root = root / "knowledge"
     if knowledge_root.is_dir():
-        for path in knowledge_root.rglob("*.md"):
+        for path in markdown_files(knowledge_root):
             if path.name.casefold() in {"readme.md", "index.md"}:
                 continue
             relative = path.relative_to(root).as_posix()
@@ -312,7 +380,7 @@ def parse_sources(path: Path) -> list[str]:
 def check_note_ids(root: Path, issues: list[Issue]) -> None:
     """Report markdown front-matter IDs used by more than one file."""
     by_id: dict[str, list[str]] = {}
-    for path in sorted(root.rglob("*.md")):
+    for path in sorted(markdown_files(root)):
         relative = path.relative_to(root).as_posix()
         if relative.startswith("templates/"):
             continue  # templates carry placeholder IDs such as EQ-0001
@@ -345,7 +413,7 @@ def check_sources(
     Source targets may live outside the knowledge-base root (for example shared
     workspace documents), so only existence is checked, not containment.
     """
-    for path in sorted(root.rglob("*.md")):
+    for path in sorted(markdown_files(root)):
         relative = path.relative_to(root).as_posix()
         if relative.startswith("templates/"):
             continue
@@ -393,7 +461,11 @@ def check_sources(
                 if key in seen:
                     continue
                 seen.add(key)
-                resolved = (path.parent / clean_target).resolve(strict=False)
+                try:
+                    resolved = checked_path(str(path.parent / clean_target), scan_roots())
+                except (ValueError, OSError) as exc:
+                    add(issues, "warning", "unchecked-source-target", relative, str(exc))
+                    continue
                 if not resolved.exists():
                     add(
                         issues,
@@ -407,6 +479,20 @@ def check_sources(
 def audit(root: Path, stale_days: int) -> tuple[list[Issue], dict[str, int]]:
     issues: list[Issue] = []
     counts = {"entities": 0, "projects": 0, "relations": 0}
+
+    # Refuse incomplete audits when either recursive root contains a network mount.
+    scan_roots.cache_clear()
+    try:
+        blocked = scan_roots()
+        root = checked_path(str(root), blocked)
+        for start in (root, checked_path(str(root / 'knowledge'), blocked)):
+            if any(start in mount.parents for mount in blocked):
+                raise ValueError(f"Refusing to search a parent of SeaDrive: {start}")
+        for relative in REQUIRED_PATHS:
+            checked_path(str(root / relative), blocked)
+    except (ValueError, OSError) as exc:
+        add(issues, "error", "restricted-scan", str(root), str(exc))
+        return issues, counts
 
     if not root.is_dir():
         add(issues, "error", "missing-root", str(root), "Knowledge-base root is not a directory")
@@ -541,7 +627,7 @@ def print_text(root: Path, issues: Iterable[Issue], counts: dict[str, int]) -> N
 
 def main() -> int:
     args = parse_args()
-    root = args.root.expanduser().resolve(strict=False)
+    root = args.root.expanduser().absolute()
     issues, counts = audit(root, args.stale_days)
     errors = sum(issue.severity == "error" for issue in issues)
     warnings = sum(issue.severity == "warning" for issue in issues)

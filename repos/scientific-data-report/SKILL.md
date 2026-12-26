@@ -9,7 +9,7 @@ Help readers understand the result, judge whether it is usable, and repeat impor
 
 ## Delivery size
 
-- **Inline:** bounded question, quick inspection, or explanation of existing results. Answer with decisive evidence; do not create a package solely because scientific data is involved.
+- **Inline:** bounded question, quick inspection, or explanation of existing results. Give the value and units where applicable, plus the decisive evidence or limitation. Skip report fields and packaging.
 - **Lean (default for saved work):** An existing report entrypoint (REPORT.md for new helper-created packages) plus actual useful data, figures, tables, or code. Keep essential provenance, commands, and QC in the report or link existing authoritative records. No mandatory sidecars or empty directories.
 - **Audited:** add AUDIT_MANIFEST.json when requested, required by the project, or needed for complex lineage and handoff. Read [references/audited.md](references/audited.md). Manuscript use increases verification requirements; it does not automatically require extra documents.
 
@@ -38,7 +38,9 @@ Keep these concise fields near the top for navigation compatibility:
     Audit status: complete | partial | blocked | exploratory
     Reproducibility: reproducible | partially_reproducible | not_reproducible | not_assessed
 
-Complete means the declared processing scope and essential checks are complete, with retraceable inputs and a usable rerun procedure; it does not certify scientific truth. Use partial for material evidence gaps and blocked when the intended result cannot be produced. Scientific confidence is optional; explain its basis if used.
+Use `complete` when the declared processing and essential checks are finished, inputs are traceable, and the procedure is usable. Use `partial` for material evidence gaps and `blocked` when the intended result cannot be produced. Explain the basis for any scientific confidence assessment separately.
+
+`Reproducibility` describes rerun readiness. Use `reproducible` when inputs, code or manual steps, parameters and environment are available. State separately in the report whether anyone reran the work. If there is no execution record, leave agreement unverified. Claim agreement only after comparing the rerun with an identified baseline. Give the quantities, comparison criterion or tolerance and observed differences, and link the execution evidence when available. For stochastic results, compare relevant statistics with their uncertainty. Explain any failures, mismatches or changes in conditions and qualify affected conclusions.
 
 ## Essential evidence
 
@@ -49,6 +51,13 @@ Complete means the declared processing scope and essential checks are complete, 
 - Preserve parameters and code/environment identity for reruns. Manual work needs sufficient actions/settings; assess whether it can actually be repeated.
 - Check choices affecting values, sample membership, statistics, or visual interpretation. Formal claims need relevant assumptions, uncertainty, and sensitivity checks. Do not invent unrelated plots or tests.
 - Separate measured results from mechanism or causal interpretation. Put necessary qualifications next to affected claims.
+
+### Formal comparisons
+
+Apply the checks that bear on the claim. Define the independent sampling unit, counts at each repeat level, pairing or grouping, and what error bars represent. Explain which sources of uncertainty could change the comparison. If key checks are missing, narrow the conclusion to the observed conditions.
+
+- **Flow experiments.** Identify independent runs and repeated measurements within each run. A sequence of 1,000 frames from one run does not establish 1,000 independent repeats. Account for temporal or spatial correlation when estimating uncertainty, for example with justified block lengths. Distinguish run-to-run scatter from calibration, timing and spatial resolution errors. Check sensitivity to choices such as the averaging window or vector rejection threshold.
+- **Flow simulations.** Separate independent realizations from snapshots, mesh cells and refinement levels. For numerical verification, check iterative convergence and conservation. Report how the quantity of interest changes with grid and time-step refinement. For unsteady statistics, examine the transient cutoff and averaging duration. Residual reduction alone cannot establish discretization accuracy. For physical validation, compare with independent measurements at matched flow and boundary conditions and account for uncertainty on both sides. Identify any data used for tuning.
 
 ## Optional files, placement, and configuration
 
@@ -70,6 +79,6 @@ Use --package-dir analyses/flow/baseline for an exact new destination without a 
 
 The bundled validator targets helper-style packages. Check existing differently named reports in place against the content and evidence requirements; do not rename reports or create sidecars merely to satisfy this validator. Schema 1 checks describe the historical package contract, not mandatory files for new work; report legacy gaps without inventing missing records.
 
-Use --allow-draft only for unfinished scaffolds. Validation checks structure and recorded consistency; manually verify numerical correctness, interpretation, and actual execution. Schema 1 manifests remain readable; do not bulk-migrate old reports.
+Use --allow-draft only for unfinished scaffolds. Lean and schema 2 reports need body content beyond headings, comments and status fields. A short paragraph or table can carry the result and evidence. Draft mode still rejects a `complete` report with no body or unfinished template markers. Validation checks structure and recorded consistency only. Review evidence sufficiency, numerical correctness, interpretation, actual execution and rerun agreement separately. Schema 1 manifests remain readable. Avoid bulk migration of old reports.
 
 Final response: link the report and useful outputs, state the result and material unresolved issues, and describe validation accurately. Avoid listing bookkeeping files.

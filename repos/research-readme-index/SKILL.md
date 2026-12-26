@@ -30,7 +30,9 @@ Determine what a page is before judging it, using this priority:
 
 1. **Explicit declaration** — the local `AGENTS.md`, README or user instruction
    says what the page is for.
-2. **Known entry file** — `README.md` is a navigation page; `REPORT.md` and
+2. **Known entry file** — `README.md` usually holds navigation. A domain README
+   identified by a knowledge-base `canonical_path` can also hold the authoritative
+   entity record. Edit only its navigation when using this skill. `REPORT.md` and
    `PROJECT.md` are object entry pages (a run report or a project record).
 3. **Knowledge-base `catalog/`** — auxiliary factual record, not a navigation
    page; it is linked once from the root page and does not own navigation links.
@@ -50,7 +52,7 @@ dates, or evidence text.
 A route entry contains exactly three things: an ID or name, one sentence saying
 what the target is for, and one resolved relative link to the entry.
 
-Never write into a README:
+Keep the following out of navigation entries:
 
 - status snapshots (`active`/`complete`/`partial`/... and Chinese equivalents);
 - dates, owners, counts, versions, progress, or confidence labels;
@@ -67,7 +69,7 @@ Optional recent-changes section: off by default. Build it only when the user or
 the project explicitly asks for one; keep it to at most 5 lines, newest first,
 rolling (oldest dropped), each line = date + ID + one-line change event +
 authority link. It is maintained by this skill during a navigation-maintenance
-round; the knowledge-base skill never writes README files.
+round. The knowledge-base skill owns entity content, including records in domain READMEs.
 
 ## Entry Format and Budget
 
@@ -90,15 +92,15 @@ round; the knowledge-base skill never writes README files.
 
 ## Layered Navigation
 
-Each README answers only the routing question for its level:
+Each navigation section answers the routing question for its level:
 
 - project root: purpose, main routes, what each top-level area owns;
 - area README: what belongs there, what does not, compact direct-child list;
 - task package: purpose, minimal inputs, key outputs, run index when applicable;
 - run `REPORT.md` or `PROJECT.md`: the object's own landing page;
 - archive README: why archived, what replaced it, whether usable as evidence;
-- knowledge-base root: four sections — 定位 / 入口 / 最近变更 (optional) / 维护
-  (a one-line pointer to `AGENTS.md`, not a rules section); knowledge-base
+- knowledge-base root: 定位 / 入口 / 最近变更 (optional) / 维护 (link to existing
+  maintenance instructions if present, without creating `AGENTS.md`); knowledge-base
   category README: direct children only, one line of purpose each, no copied
   catalog state, ID convention links the global registry once.
 
@@ -110,16 +112,29 @@ parent entry links `runs/<name>/REPORT.md` directly. A run `REPORT.md` is a vali
 landing page: do not add a duplicate README, and do not omit the run from the
 parent index.
 
+Use `--run-dir-name trials` for an existing `trials/` container. Selecting
+`--paths trials` checks its direct run folders with entries. If the container
+has no entry of its own, `--strict-index` accepts links from the owning page
+to `trials/<name>/REPORT.md`. Deeper links still receive the usual check.
+
 ## Workflow
 
 1. Read local instructions first, especially documentation language rules.
-2. Determine scope explicitly: user paths, or the current change set when the
-   tree is inside a Git work tree; otherwise require `--mtime-hours` or `--full`
-   from the user. Never start a full scan on your own.
+2. Prefer explicit paths. Otherwise use the current Git change set within the
+   project where Git is allowed. Both modes check affected directories and
+   their ancestors without following links into further pages. Only use
+   `--mtime-hours` or `--full` on request. Both walk the eligible tree.
+   Synology Drive supports local search. Use explicit scopes there and keep
+   Git operations outside synced storage. Never traverse SeaDrive or its
+   aliases. Check local mount rules before scanning. The script skips directory
+   and file symlinks during discovery and treats links into SeaDrive as unchecked.
+   Linux mount information also identifies SeaDrive bind mounts. Verify other
+   storage aliases against the host configuration before scanning.
 3. Audit when useful (the script is read-only and writes nothing by default):
 
    ```powershell
    python <skill-dir>/scripts/audit_readme_index.py --project-root . --paths tasks\flow\README.md --check
+   python <skill-dir>/scripts/audit_readme_index.py --project-root . --paths tasks\flow\trials --run-dir-name trials --strict-index --check
    python <skill-dir>/scripts/audit_readme_index.py --project-root . --full --check
    python <skill-dir>/scripts/audit_readme_index.py --project-root . --full --check --json
    python <skill-dir>/scripts/audit_readme_index.py --project-root <kb> --kb-root . --full --check
@@ -140,18 +155,20 @@ parent index.
 - `--check`: 0 = no error, 1 = error-level findings, 2 = usage/environment
   error (missing root, undetermined scope, unwritable `--out`).
 - `--strict` with `--check`: warnings also fail.
-- Severity: `error` = `missing_entry`, `missing_parent_link`, internal
-  `stale_link`; `warning` = `stale_external_link`, `unchecked` cross-tree link,
-  `budget_exceeded`, `duplicate_entry`, `cross_level_entry` (with
-  `--strict-index`).
-- Entry files default to `README.md`, `REPORT.md`, `PROJECT.md`; links inside
-  `REPORT.md`/`PROJECT.md` are checked as well.
-- `--entry-file` adds/replaces entry names; `--require-entry` marks a directory
-  as requiring an entry; `--run-dir-name` changes the run-container name;
-  `--mtime-hours` is the explicit non-Git fallback; `--kb-root` enables the
-  knowledge-base roles (`catalog/` auxiliary, section roots require entries,
-  `inbox/` skipped); `--max-entry-links` is the optional budget hint;
-  `--strict-index` also warns about links below the direct-child level.
+- Errors include `missing_entry`, `missing_parent_link` and internal `stale_link`.
+  Warnings include `stale_external_link`, `budget_exceeded`, `duplicate_entry`
+  and `cross_level_entry` (with `--strict-index`). `link_metrics` counts
+  unchecked targets by reason.
+- Entry names default to `README.md`, `REPORT.md`, `PROJECT.md` in that order.
+  Only the first matching page determines navigation and budget checks. All
+  matching files in each selected directory appear in `entry_files` and have
+  their links checked, including when only a secondary file changed recently.
+  Repeat `--entry-file` to replace the defaults in priority order.
+- `--require-entry` marks a directory as requiring an entry. `--kb-root`
+  enables knowledge-base roles (`catalog/` auxiliary, `inbox/` skipped).
+  A full audit requires entries for all existing section roots.
+- `--max-entry-links` sets the optional budget hint. `--strict-index` warns
+  about links below the direct-child level, with the run exception above.
 - `--out DIR` writes `readme_index_audit.json` and `.md`; `--json` prints JSON.
 
 ## Non-Git Usage

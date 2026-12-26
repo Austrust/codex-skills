@@ -1,8 +1,8 @@
 # Overleaf skill
 
 An agent skill that uses native Git for source discovery, editing, synchronization,
-and verification on Overleaf Cloud or a compatible self-hosted instance. Ordinary
-build checks run locally. When a server build is needed, a compatible CE+ 6.3
+and verification on Overleaf Cloud or a compatible self-hosted instance. Run
+build checks on an approved host. When a server build is needed, a compatible CE+ 6.3
 Python helper is preferred; browser automation is the fallback for capabilities
 that require it. TLS verification and ephemeral login sessions are preserved.
 Git does not replace a complete project backup.
@@ -30,8 +30,8 @@ Example: “使用 $overleaf 通过 Git 修改这个项目，推送源码并在�
 ## Tool selection
 
 - A supplied Git URL goes directly to Git; no browser menu check is needed.
-- Clone/fetch, edit, commit/push, then fetch and inspect the remote source with Git.
-- Use local `latexmk` or another available compiler for ordinary build checks.
+- Review the whole index and outgoing history. Isolate unrelated work in the original checkout and publish the requested edits from a fresh clone. Verify the remote files afterward.
+- Review project build hooks first. Use local `latexmk` only for permitted, trusted lightweight builds.
 - For required server verification or a build unavailable locally,
   use `overleaf/scripts/overleaf_web.py` on a verified compatible instance with
   web credentials. A Git token is not a web password.

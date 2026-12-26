@@ -70,7 +70,6 @@ CATALOGS = {
 
 TEMPLATE_TARGETS = {
     "knowledge-base-readme.md": "README.md",
-    "knowledge-base-agents.md": "AGENTS.md",
     "vocabulary.md": "catalog/vocabulary.md",
     "entity.md": "templates/entity.md",
     "knowledge.md": "templates/knowledge.md",
@@ -84,10 +83,14 @@ TEMPLATE_TARGETS = {
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Create missing files for a durable research and operations knowledge base."
+        description="Create missing files for a durable research and operations knowledge base.",
+        allow_abbrev=False,
     )
     parser.add_argument("root", type=Path, help="Knowledge-base root directory")
     parser.add_argument("--name", default="长期知识库", help="Human-readable knowledge-base name")
+    parser.add_argument(
+        "--with-agents", action="store_true", help="Also create AGENTS.md if explicitly requested and absent"
+    )
     parser.add_argument(
         "--dry-run", action="store_true", help="Show planned changes without writing files"
     )
@@ -102,20 +105,21 @@ def ensure_within_root(root: Path, target: Path) -> None:
 
 
 def write_text_if_missing(path: Path, content: str, dry_run: bool) -> str:
-    if path.exists():
+    if path.is_symlink() or path.exists():
         return "skipped"
     if not dry_run:
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(content, encoding="utf-8", newline="\n")
+        with path.open("x", encoding="utf-8", newline="\n") as handle:
+            handle.write(content)
     return "created"
 
 
 def write_csv_if_missing(path: Path, headers: list[str], dry_run: bool) -> str:
-    if path.exists():
+    if path.is_symlink() or path.exists():
         return "skipped"
     if not dry_run:
         path.parent.mkdir(parents=True, exist_ok=True)
-        with path.open("w", encoding="utf-8", newline="") as handle:
+        with path.open("x", encoding="utf-8", newline="") as handle:
             csv.writer(handle).writerow(headers)
     return "created"
 
@@ -147,7 +151,10 @@ def main() -> int:
         ensure_within_root(root, target)
         actions.append((write_csv_if_missing(target, headers, args.dry_run), relative))
 
-    for source_name, relative in TEMPLATE_TARGETS.items():
+    targets = TEMPLATE_TARGETS.copy()
+    if args.with_agents:
+        targets["knowledge-base-agents.md"] = "AGENTS.md"
+    for source_name, relative in targets.items():
         source = template_root / source_name
         if not source.is_file():
             print(f"ERROR: bundled template is missing: {source}", file=sys.stderr)

@@ -8,15 +8,71 @@ summary to stdout and writes nothing. Reports are written only with --out.
 from __future__ import annotations
 
 import argparse
+from collections import deque
 import json
 import os
 import re
 import subprocess
 import sys
 from datetime import datetime, timedelta
+from functools import lru_cache
 from pathlib import Path
-from typing import Iterable
+from typing import Iterable, Iterator
 from urllib.parse import unquote, urlsplit
+
+# Keep these path checks identical in the three independently installed scanners.
+def seadrive_roots() -> set[Path]:
+    """Identify SeaDrive and Linux bind aliases without querying the mounts."""
+    roots = {Path.home().resolve() / "SeaDrive"}
+    if sys.platform.startswith("linux"):
+        mounts = []
+        devices = set()
+        with open("/proc/self/mountinfo", encoding="utf-8", errors="surrogateescape") as info:
+            for line in info:
+                before, after = line.split(" - ", 1)
+                device, _, target = before.split()[2:5]
+                fs, source = after.split()[:2]
+                mount = Path(re.sub(r"\\([0-7]{3})", lambda m: chr(int(m[1], 8)), target))
+                mounts.append((device, mount))
+                if mount in roots or "seadrive" in (fs + " " + source).lower():
+                    devices.add(device)
+        roots.update(mount for device, mount in mounts if device in devices)
+    return roots
+
+
+def is_link(path: Path) -> bool:
+    return path.is_symlink() or (hasattr(path, "is_junction") and path.is_junction())
+
+
+def checked_path(value: str, blocked: set[Path]) -> Path:
+    """Resolve explicit paths one link at a time, stopping before a blocked mount."""
+    if not value:
+        raise ValueError("Expected a non-empty path")
+    path = Path(value).expanduser().absolute()
+    current = Path(path.anchor)
+    pending = deque(path.parts[1:])
+    links = 0
+    while pending:
+        part = pending.popleft()
+        if part == "..":
+            current = current.parent
+            continue
+        child = current / part
+        if child in blocked:
+            raise ValueError(f"SeaDrive is excluded from scanning: {child}")
+        if is_link(child):
+            links += 1
+            if links > 40:
+                raise ValueError(f"Too many symbolic links: {value}")
+            target = child.readlink()
+            if target.is_absolute():
+                current = Path(target.anchor)
+                target = target.relative_to(current)
+            pending.extendleft(reversed(target.parts))
+        else:
+            current = child
+    return current
+
 
 DEFAULT_RUN_DIR_NAME = "runs"
 ENTRY_NAMES = ("README.md", "REPORT.md", "PROJECT.md")
@@ -99,17 +155,41 @@ def is_within(path: Path, root: Path) -> bool:
 def entry_names(args: argparse.Namespace | None = None) -> tuple[str, ...]:
     custom = getattr(args, "entry_file", None) if args is not None else None
     if custom:
-        return tuple(custom)
+        return tuple(dict.fromkeys(custom))
     return ENTRY_NAMES
 
 
-def entry_file(directory: Path, names: Iterable[str]) -> Path | None:
-    """Return the object's single landing file. README wins over REPORT/PROJECT."""
+is_alias = is_link
+scan_roots = lru_cache(maxsize=1)(seadrive_roots)
+
+
+def on_seadrive(path: Path) -> bool:
+    return path in scan_roots() or any(part.casefold() == "seadrive" for part in path.parts)
+
+
+def local_path(path: Path) -> Path:
+    """Reject known network mounts before reading entries or enumerating children."""
+    if not on_seadrive(path):
+        try:
+            resolved = checked_path(str(path), scan_roots())
+        except ValueError as exc:
+            raise ScopeError("SeaDrive" if "SeaDrive" in str(exc) else "inaccessible path") from exc
+        if not on_seadrive(resolved):
+            return resolved
+    raise ScopeError("SeaDrive")
+
+
+def entry_files(directory: Path, names: Iterable[str]) -> Iterator[Path]:
+    """Yield every regular entry in landing-page priority order."""
     for name in names:
         candidate = directory / name
-        if candidate.is_file():
-            return candidate
-    return None
+        if not on_seadrive(candidate) and not is_alias(candidate) and candidate.is_file():
+            yield candidate
+
+
+def entry_file(directory: Path, names: Iterable[str]) -> Path | None:
+    """Only the first entry owns navigation for this directory."""
+    return next(entry_files(directory, names), None)
 
 
 def skipped_parts(kb_root: Path | None) -> set[str]:
@@ -117,32 +197,32 @@ def skipped_parts(kb_root: Path | None) -> set[str]:
 
 
 def is_skipped(path: Path, root: Path, kb_root: Path | None) -> bool:
-    if path.is_symlink():
-        return True
-    if not is_within(path, root):
-        return False
     try:
-        parts = path.resolve().relative_to(root.resolve()).parts
-    except (ValueError, OSError):
+        parts = path.relative_to(root).parts
+    except ValueError:
         return True
-    return any(part in skipped_parts(kb_root) for part in parts)
+    current = root
+    for part in parts:
+        current /= part
+        if part == ".." or part in skipped_parts(kb_root) or on_seadrive(current) or is_alias(current):
+            return True
+    return False
 
 
-def walk_dirs(root: Path, kb_root: Path | None) -> list[Path]:
-    directories: list[Path] = []
-    for current, dirs, _ in os.walk(root, followlinks=False):
-        here = Path(current)
-        keep: list[str] = []
-        for name in dirs:
-            child = here / name
-            if child.is_symlink():
-                continue
-            if name in skipped_parts(kb_root):
-                continue
-            keep.append(name)
-        dirs[:] = keep
-        directories.append(here)
-    return directories
+def child_dirs(directory: Path, kb_root: Path | None) -> Iterator[Path]:
+    for child in directory.iterdir():
+        if child.name in skipped_parts(kb_root) or on_seadrive(child) or is_alias(child):
+            continue
+        if child.is_dir():
+            yield child
+
+
+def walk_dirs(root: Path, kb_root: Path | None) -> Iterator[Path]:
+    pending = [root]
+    while pending:
+        directory = pending.pop()
+        yield directory
+        pending.extend(child_dirs(directory, kb_root))
 
 
 def git_changed_paths(root: Path) -> list[Path] | None:
@@ -159,7 +239,8 @@ def git_changed_paths(root: Path) -> list[Path] | None:
             return None
         repo = Path(top.stdout.strip())
         status = subprocess.run(
-            ["git", "-C", str(repo), "status", "--porcelain=v1", "-z"],
+            ["git", "--no-optional-locks", "-C", str(root), "status", "--porcelain=v1", "-z",
+             "--no-renames", "--ignore-submodules=all", "--", ".", ":(exclude,icase,glob)**/SeaDrive/**"],
             capture_output=True,
             text=True,
             timeout=20,
@@ -173,22 +254,18 @@ def git_changed_paths(root: Path) -> list[Path] | None:
     for record in status.stdout.split("\0"):
         if not record:
             continue
-        raw = record[3:] if len(record) > 3 and record[2] == " " else record[2:]
-        raw = raw.strip()
-        if not raw or " -> " in raw:
-            continue
-        candidate = (repo / raw).resolve()
-        if candidate == root.resolve() or root.resolve() in candidate.parents:
+        # Porcelain v1 with --no-renames emits one NUL-terminated 'XY path'.
+        candidate = repo / record[3:]
+        if candidate == root or root in candidate.parents:
             paths.append(candidate)
     return paths
 
 
-def mtime_changed_paths(root: Path, hours: float, names: Iterable[str]) -> list[Path]:
+def mtime_changed_paths(root: Path, hours: float, names: Iterable[str], kb_root: Path | None) -> list[Path]:
     cutoff = datetime.now() - timedelta(hours=hours)
     found: list[Path] = []
-    for directory in walk_dirs(root, None):
-        entry = entry_file(directory, names)
-        if entry is not None:
+    for directory in walk_dirs(root, kb_root):
+        for entry in entry_files(directory, names):
             try:
                 if datetime.fromtimestamp(entry.stat().st_mtime) >= cutoff:
                     found.append(entry)
@@ -197,8 +274,8 @@ def mtime_changed_paths(root: Path, hours: float, names: Iterable[str]) -> list[
     return found
 
 
-def discover_scope(root: Path, args: argparse.Namespace) -> tuple[list[Path], str, str]:
-    """Explicit paths > generated change set (Git) > explicit mtime. Never full."""
+def discover_scope(root: Path, args: argparse.Namespace, kb_root: Path | None) -> tuple[list[Path], str, str]:
+    """Use an explicit scope first. Git is the only automatic fallback."""
     names = entry_names(args)
     if args.paths:
         paths = []
@@ -209,10 +286,13 @@ def discover_scope(root: Path, args: argparse.Namespace) -> tuple[list[Path], st
     if args.full:
         return [], "full", "explicit --full"
     if args.mtime_hours is not None:
-        return mtime_changed_paths(root, args.mtime_hours, names), "mtime", (
+        return mtime_changed_paths(root, args.mtime_hours, names, kb_root), "mtime", (
             f"explicit --mtime-hours {args.mtime_hours}"
         )
-    changed = git_changed_paths(root)
+    use_git = not any(root in mount.parents for mount in scan_roots()) and not any(
+        part.casefold() == "synologydrive" for part in root.parts
+    )
+    changed = git_changed_paths(root) if use_git else None
     if changed is not None:
         return changed, "git", "Git porcelain change set"
     raise ScopeError(
@@ -253,14 +333,16 @@ def resolve_target(entry: Path, raw: str, root: Path) -> dict:
     if not candidate.is_absolute():
         candidate = entry.parent / candidate
     try:
-        resolved = candidate.resolve()
-    except OSError:
+        resolved = local_path(candidate)
+    except ScopeError as error:
+        return {"state": "unchecked", "reason": str(error), "target": raw}
+    except (OSError, RuntimeError):
         return {"state": "unchecked", "reason": "unresolvable path", "target": raw}
     inside = resolved == root.resolve() or root.resolve() in resolved.parents
     try:
         exists = resolved.exists()
     except OSError:
-        exists = False
+        return {"state": "unchecked", "reason": "inaccessible path", "target": raw}
     if inside:
         if exists:
             return {"state": "valid", "path": resolved, "target": raw}
@@ -326,96 +408,70 @@ def build_index(
             current = path if path.is_dir() else path.parent
             if not current.exists():
                 current = current.parent
-            if not is_within(current, root):
-                continue
-            while True:
-                if is_within(current, root):
-                    seeds.add(current)
-                if current == root or current.parent == current:
-                    break
+            if current.is_dir():
+                if current == path and current != root and current.name == args.run_dir_name:
+                    # A run container can be a transparent grouping with no README.
+                    seeds.update(child_dirs(current, kb_root))
+                else:
+                    forced.add(current)
+            while current != root and current != current.parent:
+                seeds.add(current)
                 current = current.parent
+            seeds.add(root)
         seed_dirs = sorted(seeds)
 
     for directory in seed_dirs:
-        if is_skipped(directory, root, kb_root):
-            continue
         landing = entry_file(directory, names)
         if landing is not None:
             candidates.add(directory)
             entries[directory] = landing
-        elif directory == root:
+        elif directory == root or directory in forced:
             candidates.add(directory)
 
     for item in args.require_entry or []:
         required = Path(item)
         required = required if required.is_absolute() else root / required
-        required = required.resolve()
-        if required.is_dir() and is_within(required, root) and not is_skipped(required, root, kb_root):
+        if not is_skipped(required, root, kb_root) and required.is_dir():
             candidates.add(required)
             forced.add(required)
 
-    if kb_root is not None:
+    if kb_root is not None and mode == "full":
         for section in KB_SECTION_ROOTS:
-            section_dir = (kb_root / section).resolve()
-            if section_dir.is_dir() and not is_skipped(section_dir, root, kb_root):
+            section_dir = kb_root / section
+            if not is_skipped(section_dir, root, kb_root) and section_dir.is_dir():
                 candidates.add(section_dir)
                 forced.add(section_dir)
 
-    for path in input_paths:
-        current = path if path.is_dir() else path.parent
-        if current.is_dir() and is_within(current, root) and not is_skipped(current, root, kb_root):
-            candidates.add(current.resolve())
-            forced.add(current.resolve())
-
-    # A parent README link is a navigational promise: the linked directory or
-    # the directory holding a linked entry file becomes a candidate too.
-    queue = list(entries)
-    seen: set[str] = set()
-    while queue:
-        directory = queue.pop()
-        if norm(directory) in seen:
+    # Check direct navigation promises without recursively auditing linked pages.
+    # Ancestors in a partial audit supply parent links, not unrelated branches.
+    for directory, landing in entries.items():
+        if mode != "full" and directory not in forced:
             continue
-        seen.add(norm(directory))
-        for link in resolve_entry_links(entries[directory], root):
-            if link.get("state") != "valid":
+        if determine_role(landing, root, kb_root) != "navigation":
+            continue
+        for link in resolve_entry_links(landing, root):
+            if link.get("state") != "valid" or link.get("external"):
                 continue
-            target_dir = referencable(link.get("path"))
-            if target_dir is None or target_dir == root:
+            target_dir = link.get("path")
+            if target_dir is None or target_dir == root or not target_dir.is_dir():
                 continue
-            if not is_within(target_dir, root) or is_skipped(target_dir, root, kb_root):
+            if target_dir in entries or is_skipped(target_dir, root, kb_root):
                 continue
-            target_dir = target_dir.resolve()
-            if is_object_bundle(target_dir, names):
+            if entry_file(target_dir, names) or is_object_bundle(target_dir):
                 continue
             candidates.add(target_dir)
-            if target_dir not in entries:
-                landing = entry_file(target_dir, names)
-                if landing is not None:
-                    entries[target_dir] = landing
-                    queue.append(target_dir)
 
-    filtered: set[Path] = set()
-    for directory in candidates:
-        if not directory.is_dir() or directory.is_symlink():
-            continue
-        if not is_within(directory, root) or is_skipped(directory, root, kb_root):
-            continue
-        filtered.add(directory.resolve())
-
-    fixed_entries: dict[Path, Path] = {}
-    for directory in filtered:
-        landing = entries.get(directory)
-        if landing is None:
-            landing = entry_file(directory, names)
+    for directory in forced - entries.keys():
+        landing = entry_file(directory, names)
         if landing is not None:
-            fixed_entries[directory] = landing
+            entries[directory] = landing
     roles = {
         directory: determine_role(landing, root, kb_root)
-        for directory, landing in fixed_entries.items()
+        for directory, landing in entries.items()
     }
     # In a knowledge base, a README that lists two or more direct children is a
     # category navigation page; record/entity READMEs stay "unknown".
-    for directory, landing in fixed_entries.items():
+    for directory, landing in entries.items():
         if roles.get(directory) != "unknown":
             continue
         direct_children = 0
@@ -427,17 +483,15 @@ def build_index(
                 direct_children += 1
         if direct_children >= 2:
             roles[directory] = "navigation"
-    return filtered, fixed_entries, forced, roles
+    return candidates, entries, forced, roles
 
 
-def is_object_bundle(directory: Path, names: Iterable[str]) -> bool:
+def is_object_bundle(directory: Path) -> bool:
     """A record bundle (SRC-0010/...) is an object, not a navigation level."""
     if not OBJECT_BUNDLE_RE.match(directory.name):
         return False
-    if entry_file(directory, names) is not None:
-        return False
     try:
-        return any(item.is_file() for item in directory.iterdir())
+        return any(not on_seadrive(item) and not is_alias(item) and item.is_file() for item in directory.iterdir())
     except OSError:
         return False
 
@@ -445,13 +499,12 @@ def is_object_bundle(directory: Path, names: Iterable[str]) -> bool:
 def is_pure_resource(directory: Path, kb_root: Path | None) -> bool:
     """A folder of non-Markdown assets with no subfolders needs no entry page."""
     try:
-        children = list(directory.iterdir())
+        children = [item for item in directory.iterdir() if not on_seadrive(item) and not is_alias(item)]
     except OSError:
         return True
     subdirs = [
         item for item in children
-        if item.is_dir() and not item.is_symlink()
-        and item.name not in skipped_parts(kb_root)
+        if item.is_dir() and item.name not in skipped_parts(kb_root)
     ]
     markdown = [item for item in children if item.is_file() and item.suffix.lower() == ".md"]
     return not subdirs and not markdown
@@ -516,6 +569,7 @@ def check_parent_links(
     entries: dict[Path, Path],
     roles: dict[Path, str],
     strict_index: bool,
+    run_dir_name: str,
 ) -> list[dict]:
     gaps: list[dict] = []
     seen_cross: set[tuple[str, str]] = set()
@@ -548,6 +602,9 @@ def check_parent_links(
                     continue
                 if len(parts) <= 1:
                     continue
+                if len(parts) == 2 and parts[0] == run_dir_name and target.parent not in entries:
+                    # The owning task may link straight through a transparent run container.
+                    continue
                 key = (str(parent_entry), str(target))
                 if key in seen_cross:
                     continue
@@ -565,11 +622,11 @@ def check_parent_links(
 
 def check_links(
     root: Path,
-    entries: dict[Path, Path],
+    files: Iterable[Path],
     metrics: dict[str, int],
 ) -> list[dict]:
     gaps: list[dict] = []
-    for directory, landing in sorted(entries.items()):
+    for landing in files:
         targets: dict[str, int] = {}
         for match in LINK_RE.finditer(safe_read(landing)):
             link = resolve_target(landing, match.group(1), root)
@@ -671,20 +728,26 @@ def write_markdown(path: Path, data: dict) -> None:
     path.write_text("\n".join(lines).rstrip() + "\n", encoding="utf-8")
 
 
+def single_name(value: str) -> str:
+    if not value or value in (".", "..") or "/" in value or "\\" in value or Path(value).drive:
+        raise argparse.ArgumentTypeError("Expected a single name without a path.")
+    return value
+
+
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="Audit README navigation. Read-only: prints only, writes files only with --out."
     )
     parser.add_argument("--project-root", default=".",
                         help="Project or knowledge-base root. Defaults to current directory.")
-    parser.add_argument("--paths", nargs="*", help="Explicit changed paths (files or directories).")
+    parser.add_argument("--paths", nargs="+", help="Explicit changed paths (files or directories).")
     parser.add_argument("--full", action="store_true", help="Explicit full-project scan. Never implied.")
     parser.add_argument("--mtime-hours", type=float, default=None,
                         help="Explicit mtime fallback in hours (never implied).")
-    parser.add_argument("--run-dir-name", default=DEFAULT_RUN_DIR_NAME,
-                        help="Existing run-container directory name. Defaults to runs.")
-    parser.add_argument("--entry-file", action="append", default=None,
-                        help="Entry file name, repeatable. Defaults to README.md, REPORT.md, PROJECT.md.")
+    parser.add_argument("--run-dir-name", type=single_name, default=DEFAULT_RUN_DIR_NAME,
+                        help="Run container whose direct runs may be indexed by the parent. Default: runs.")
+    parser.add_argument("--entry-file", action="append", type=single_name, default=None,
+                        help="Replace entry names in priority order. Defaults to README.md, REPORT.md, PROJECT.md.")
     parser.add_argument("--require-entry", action="append", default=None,
                         help="Directory that must have an entry file, repeatable.")
     parser.add_argument("--kb-root", default=None,
@@ -707,7 +770,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
-    root = Path(args.project_root).resolve()
+    scan_roots.cache_clear()
+    try:
+        root = local_path(Path(args.project_root).absolute())
+    except (ScopeError, OSError, RuntimeError) as error:
+        print(f"Cannot audit project root: {error}", file=sys.stderr)
+        return 2
     if not root.is_dir():
         print(f"Project root does not exist or is not a directory: {root}", file=sys.stderr)
         return 2
@@ -715,25 +783,28 @@ def main(argv: list[str] | None = None) -> int:
     kb_root: Path | None = None
     if args.kb_root:
         kb_root = Path(args.kb_root)
-        kb_root = (kb_root if kb_root.is_absolute() else root / kb_root).resolve()
-        if not kb_root.is_dir() or not is_within(kb_root, root):
+        kb_root = kb_root if kb_root.is_absolute() else root / kb_root
+        if is_skipped(kb_root, root, None) or not kb_root.is_dir():
             print(f"KB root must be an existing directory inside the project root: {kb_root}", file=sys.stderr)
             return 2
 
     try:
-        input_paths, mode, scope_source = discover_scope(root, args)
-    except ScopeError as error:
+        input_paths, mode, scope_source = discover_scope(root, args, kb_root)
+        normalized_paths = [path for path in input_paths if not is_skipped(path, root, kb_root)]
+        if mode == "paths" and not normalized_paths:
+            raise ScopeError("No eligible project paths in --paths.")
+        candidates, entries, forced, roles = build_index(root, mode, normalized_paths, args, kb_root)
+    except (ScopeError, OSError) as error:
         print(str(error), file=sys.stderr)
         return 2
-    normalized_paths = [(path if path.is_absolute() else root / path) for path in input_paths]
 
-    candidates, entries, forced, roles = build_index(root, mode, normalized_paths, args, kb_root)
-
+    names = entry_names(args)
+    files = sorted({path for directory in entries for path in entry_files(directory, names)})
     metrics: dict[str, int] = {}
     gaps: list[dict] = []
     gaps.extend(check_missing_entries(root, candidates, entries, forced, kb_root))
-    gaps.extend(check_parent_links(root, candidates, entries, roles, args.strict_index))
-    gaps.extend(check_links(root, entries, metrics))
+    gaps.extend(check_parent_links(root, candidates, entries, roles, args.strict_index, args.run_dir_name))
+    gaps.extend(check_links(root, files, metrics))
     gaps.extend(check_budget(root, entries, roles, args.max_entry_links))
 
     errors = [gap for gap in gaps if gap["severity"] == "error"]
@@ -746,7 +817,7 @@ def main(argv: list[str] | None = None) -> int:
         "scope_source": scope_source,
         "kb_mode": kb_root is not None,
         "run_dir_name": args.run_dir_name,
-        "entry_files": [rel(path, root) for path in sorted(entries.values())],
+        "entry_files": [rel(path, root) for path in files],
         "candidates": [rel(path, root) for path in sorted(candidates)],
         "input_paths": [
             rel(path, root) if is_within(path, root) else str(path)
@@ -762,10 +833,13 @@ def main(argv: list[str] | None = None) -> int:
         out_dir = Path(args.out)
         out_dir = out_dir if out_dir.is_absolute() else root / out_dir
         try:
+            out_dir = local_path(out_dir)
+            if any(is_alias(out_dir / f"readme_index_audit.{ext}") for ext in ("json", "md")):
+                raise ScopeError("Report output cannot be a symbolic link.")
             out_dir.mkdir(parents=True, exist_ok=True)
             write_json(out_dir / "readme_index_audit.json", data)
             write_markdown(out_dir / "readme_index_audit.md", data)
-        except OSError as error:
+        except (ScopeError, OSError, RuntimeError) as error:
             print(f"Cannot write report: {error}", file=sys.stderr)
             return 2
 
@@ -773,7 +847,7 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(data, ensure_ascii=False, indent=2))
     elif not args.quiet:
         print(f"README index audit: {mode} ({scope_source})")
-        print(f"Candidates: {len(candidates)}  Entries: {len(entries)}  Gaps: {len(gaps)} "
+        print(f"Candidates: {len(candidates)}  Entries: {len(files)}  Gaps: {len(gaps)} "
               f"(error={len(errors)}, warning={len(warnings)})")
         shown = 0
         for gap in gaps:
