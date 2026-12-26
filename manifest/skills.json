@@ -1,6 +1,6 @@
 {
   "schema_version": 2,
-  "generated_at": "2026-11-05",
+  "generated_at": "2026-12-26",
   "latest_release": "v2026.11.03",
   "owner": "Austrust",
   "collection_repository": "https://github.com/Austrust/codex-skills.git",
@@ -247,6 +247,15 @@
     {
       "name": "mechanical-drawing",
       "source_path": "repos/mechanical-drawing",
+      "targets": [
+        "codex",
+        "agents"
+      ],
+      "storage": "vendored"
+    },
+    {
+      "name": "assembly-manual",
+      "source_path": "repos/assembly-manual",
       "targets": [
         "codex",
         "agents"

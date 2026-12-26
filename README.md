@@ -38,6 +38,7 @@ personal forks. `manifest/skills.json` schema 2 declares sources and dependencie
 | `to-tickets` | [repos/grill-me/skills/engineering/to-tickets](https://github.com/mattpocock/skills/tree/4ae2317ddb22b046e26455e4f9c9b3aaaf62212d/skills/engineering/to-tickets) | Original-upstream submodule |
 | `homebox-cli` | [repos/homebox-cli](repos/homebox-cli/SKILL.md) | Personal source |
 | `mechanical-drawing` | [repos/mechanical-drawing](repos/mechanical-drawing/SKILL.md) | Personal source |
+| `assembly-manual` | [repos/assembly-manual](repos/assembly-manual/SKILL.md) | Personal source |
 
 ## Install on a new machine
 
@@ -63,6 +64,7 @@ Select individual skills with dependencies first:
 ```powershell
 .\scripts\install.ps1 -Target agents -Skill to-kanban
 .\scripts\install.ps1 -Target agents -Skill grill-me
+.\scripts\install.ps1 -Target agents -Skill assembly-manual
 ```
 
 `to-kanban` includes `planka-kanban`; `grill-me` includes `grilling`.
