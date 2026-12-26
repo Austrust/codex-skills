@@ -56,7 +56,7 @@
       "storage": "submodule",
       "repository": "https://github.com/mattpocock/skills.git",
       "branch": "main",
-      "pinned_commit": "4ae2317ddb22b046e26455e4f9c9b3aaaf62212d",
+      "pinned_commit": "688f28b1fffc493a91d0d92f4a41ec1a8a853194",
       "submodule_path": "repos/grill-me"
     },
     {
@@ -72,7 +72,7 @@
       "storage": "submodule",
       "repository": "https://github.com/mattpocock/skills.git",
       "branch": "main",
-      "pinned_commit": "4ae2317ddb22b046e26455e4f9c9b3aaaf62212d",
+      "pinned_commit": "688f28b1fffc493a91d0d92f4a41ec1a8a853194",
       "submodule_path": "repos/grill-me"
     },
     {
@@ -85,7 +85,7 @@
       "storage": "submodule",
       "repository": "https://github.com/mattpocock/skills.git",
       "branch": "main",
-      "pinned_commit": "4ae2317ddb22b046e26455e4f9c9b3aaaf62212d",
+      "pinned_commit": "688f28b1fffc493a91d0d92f4a41ec1a8a853194",
       "submodule_path": "repos/grill-me"
     },
     {
