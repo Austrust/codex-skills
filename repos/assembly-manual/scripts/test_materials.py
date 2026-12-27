@@ -16,14 +16,18 @@ class MaterialTests(unittest.TestCase):
         self.data = build.load_data(build.HERE.parent / 'examples' / 'stand.json')
         self.base = self.data['parts']['A']
         self.first, self.second = [step['parts'] for step in self.data['steps']]
+        del self.data['overview']['scene']
+        self.data['overview']['figure'] = 'verified.svg'
         for step in self.data['steps']:
             del step['scene']
             step['figure'] = 'verified.svg'
+            step['figureReason'] = '仅有实物近照，按图中接口标记对位。'
 
     def test_stand_and_figure_only(self):
         with TemporaryDirectory() as tmp, patch.object(build, 'diagram', side_effect=AssertionError):
             root = Path(tmp)
             (root / 'verified.svg').write_text('<svg xmlns="http://www.w3.org/2000/svg"/>')
+            build.review(self.data)
             pages, models = build.pages(self.data, root)
             self.assertEqual(models, [[], []])
             self.assertIn('data:image/svg+xml', pages)

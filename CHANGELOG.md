@@ -6,6 +6,9 @@ Notable changes to this personal skill collection. Releases use date-based tags
 
 ## Unreleased
 
+- Updated `assembly-manual` with a finished assembly view, printable parts
+  index, step prerequisites, recovery actions and paired alignment and seated
+  views. The new `--check` command flags missing context and conversational copy.
 - Added `assembly-manual` for offline, mobile-friendly assembly guides with
   interactive 3D diagrams, step checklists, local progress and full A4 printing.
   Includes a Python standard-library generator and a two-step example.
