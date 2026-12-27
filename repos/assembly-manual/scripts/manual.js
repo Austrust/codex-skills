@@ -1,12 +1,24 @@
 (()=>{
-const [name,rev,scenes]=manualData,$=id=>document.getElementById('am-'+id),pages=[...document.querySelectorAll('.am-page')],key=JSON.stringify(['am',name,rev]);
+const [name,rev,scenes,views,components]=manualData,$=id=>document.getElementById('am-'+id),pages=[...document.querySelectorAll('.am-page')],key=JSON.stringify(['am',name,rev]);
 const cover=$('cover');
-const state={i:cover?-1:0,ok:[],checks:[],notes:[]};let storage=true,run=0;
+const state={i:cover?-1:0,ok:[],checks:[],notes:[],records:[]};let storage=true,run=0;
 try{Object.assign(state,JSON.parse(localStorage.getItem(key)||'{}'))}catch{storage=false}
+let artist,stopView;
+function filled(c){
+ if(c.type==='checkbox')return c.checked;
+ const value=c.value.trim();
+ if(c.dataset.expected)return value===c.dataset.expected;
+ return !!value&&!/^(未测|待测|待核|未完成|失败|不通过|不合格|异常|NG\b|FAIL\b|[-—]+$)/i.test(value);
+}
+function complete(i){return i>=0&&[...pages[i].querySelectorAll('input')].every(filled)}
+const ordered=pages.some(p=>p.querySelector('.am-record'));
 function save(){try{localStorage.setItem(key,JSON.stringify(state))}catch{storage=false}
  $('status').textContent=storage?'进度保存在当前浏览器。':'无法自动保存，关闭前请导出记录。';
  $('progress').textContent=`${state.ok.filter(Boolean).length} / ${pages.length} 已验收`;
- $('confirm').disabled=state.i<0||![...pages[state.i].querySelectorAll('input[type=checkbox]')].every(c=>c.checked);
+ const pending=ordered?pages.findIndex((p,i)=>i<state.i&&!state.ok[i]):-1;
+ $('confirm').disabled=!complete(state.i)||pending>=0;
+ if(pending>=0)$('status').textContent+=` 预览中，先核对第 ${pending+1} 步。`;
+ else if(state.i>=0&&[...pages[state.i].querySelectorAll('.am-record input')].some(c=>!filled(c)))$('status').textContent+=' 请填全记录并复核不符项。';
  $('confirm').textContent=state.ok[state.i]?'取消本步验收':'确认验收'+(state.i<pages.length-1?'并继续':'');
  pages.forEach((p,i)=>$('menu').options[i+Number(!!cover)].textContent=`${state.ok[i]?'✓ ':''}${i+1}　${p.querySelector('h2').textContent}`)}
 function mount(p,models){
@@ -57,15 +69,42 @@ function mount(p,models){
  let pointers=new Map();svg.onpointerdown=e=>{svg.setPointerCapture(e.pointerId);pointers.set(e.pointerId,e)};svg.onpointerup=svg.onpointercancel=e=>pointers.delete(e.pointerId);svg.onpointermove=e=>{let a=pointers.get(e.pointerId);if(!a)return;let b=[...pointers.values()].find(v=>v.pointerId!==e.pointerId);if(b){let dist=v=>Math.hypot(v.clientX-b.clientX,v.clientY-b.clientY);scale(dist(e)/Math.max(1,dist(a)))}else{az-=(e.clientX-a.clientX)*.01;el=Math.max(-1.55,Math.min(1.55,el+(e.clientY-a.clientY)*.01));draw()}pointers.set(e.pointerId,e)};
  draw();p.classList.add('am-3d')}
 function go(i){
+ if(stopView)stopView();
+ if(cover){cover.classList.remove('am-3d');cover.querySelector('.am-live').replaceChildren()}
  cancelAnimationFrame(run);run=0;
  i=Math.min(pages.length-1,Math.max(cover?-1:0,Number.isInteger(i)?i:0));state.i=i;
  if(cover)cover.hidden=i!==-1;
  $('bottom').hidden=i===-1;
- pages.forEach((p,j)=>{p.classList.toggle('am-current',j===i);p.classList.remove('am-3d');p.querySelector('.am-live').replaceChildren()});let p=pages[i];if(scenes[i]?.length)mount(p,scenes[i]);$('menu').value=i;$('prev').disabled=i===(cover?-1:0);$('next').textContent=i<0?'开始装配':'下一步';$('next').disabled=i===pages.length-1;$('note').value=state.notes[i]||'';$('bom').open=i===-1;save();window.scrollTo(0,0)}
+ pages.forEach((p,j)=>{p.classList.toggle('am-current',j===i);p.classList.remove('am-3d');p.querySelector('.am-live').replaceChildren()});let p=i===-1?cover:pages[i];
+ if(views[i+1]&&!document.getElementById('am-proof')){
+  try{artist??=createIllustrator(THREE,components);stopView=mountIllustration(p.querySelector('.am-live'),artist,views[i+1])}
+  catch(err){p.querySelector('.am-live').replaceChildren();console.warn('三维不可用，显示静图',err)}
+ }else if(scenes[i]?.length)mount(p,scenes[i]);
+ $('menu').value=i;$('prev').disabled=i===(cover?-1:0);$('next').textContent=i<0?'开始装配':'下一步';$('next').disabled=i===pages.length-1;$('note').value=state.notes[i]||'';$('bom').open=i===-1;save();window.scrollTo(0,0)}
 if(cover)$('menu').add(new Option('总览与备料',-1));
-pages.forEach((p,i)=>{$('menu').add(new Option('',i));p.querySelectorAll('input').forEach((c,j)=>{state.checks[i]??=[];c.checked=!!state.checks[i][j];c.onchange=()=>{state.checks[i][j]=c.checked;if(!c.checked)state.ok[i]=false;save()}})});
-$('prev').onclick=()=>go(state.i-1);$('next').onclick=()=>go(state.i+1);$('menu').onchange=e=>go(+e.target.value);$('note').oninput=e=>{state.notes[state.i]=e.target.value;save()};$('confirm').onclick=()=>{let i=state.i;state.ok[i]=!state.ok[i];if(state.ok[i]&&i<pages.length-1)go(i+1);else save()};function follow(e){let link=e.target.closest('a[href^=\"#am\"]');if(link){e.preventDefault();go(Number(link.hash.slice(3))-1)}}
+pages.forEach((p,i)=>{
+ $('menu').add(new Option('',i));
+ p.querySelectorAll('input[type=checkbox]').forEach((c,j)=>{
+  state.checks[i]??=[];c.checked=!!state.checks[i][j];
+  c.onchange=()=>{state.checks[i][j]=c.checked;if(!c.checked)invalidate(i);save()}
+ });
+ p.querySelectorAll('.am-record input[type=text]').forEach((c,j)=>{
+  state.records[i]??=[];c.value=state.records[i][j]||'';if(c.value&&!filled(c))c.setAttribute('aria-invalid','true');
+  c.oninput=()=>{state.records[i][j]=c.value;c.setAttribute('aria-invalid',String(!filled(c)));
+   const row=c.closest('tr'),pass=row.querySelector('[type=checkbox]');
+   pass.disabled=![...row.querySelectorAll('[type=text]')].every(filled);pass.checked=false;pass.onchange()}
+ });
+ p.querySelectorAll('.am-record tbody tr').forEach(row=>{
+  const pass=row.querySelector('[type=checkbox]');
+  pass.disabled=![...row.querySelectorAll('[type=text]')].every(filled);
+  if(pass.disabled)pass.checked=false;
+ });
+ if(!complete(i)||(ordered&&!state.ok[i]))invalidate(i);
+});
+function invalidate(i){state.ok[i]=false;if(ordered)state.ok.fill(false,i)}
+function entries(p){return [...p.querySelectorAll('.am-record input')].map(c=>c.getAttribute('aria-label')+'　'+(c.type==='checkbox'?(c.checked?'是':'否'):(c.value.trim()||'未填'))).join('\n')}
+$('prev').onclick=()=>go(state.i-1);$('next').onclick=()=>go(state.i+1);$('menu').onchange=e=>go(+e.target.value);$('note').oninput=e=>{state.notes[state.i]=e.target.value;save()};$('confirm').onclick=()=>{let i=state.i;if(state.ok[i])invalidate(i);else state.ok[i]=true;if(state.ok[i]&&i<pages.length-1)go(i+1);else save()};function follow(e){let link=e.target.closest('a[href^=\"#am\"]');if(link){e.preventDefault();go(Number(link.hash.slice(3))-1)}}
 $('bom').onclick=follow;if(cover)cover.onclick=follow;
-$('save').onclick=()=>{let a=document.createElement('a');a.href=URL.createObjectURL(new Blob([name+' '+rev+'\n'+pages.map((p,i)=>`${i+1} ${p.querySelector('h2').textContent}　${state.ok[i]?'通过':'待核'}\n${state.notes[i]||''}`).join('\n')],{type:'text/plain'}));a.download=name+'-'+rev+'-记录.txt';a.click();setTimeout(()=>URL.revokeObjectURL(a.href),3000)};
-const popup=document.createElement('dialog');popup.id='am-pop';document.body.append(popup);popup.onclick=()=>popup.close();document.querySelectorAll('.am-item img').forEach(img=>img.onclick=()=>{popup.replaceChildren(img.cloneNode());popup.showModal()});go(state.i);document.body.classList.add('am-active');$('bar').hidden=false;window.addEventListener('beforeprint',()=>{$('bom').dataset.open=String($('bom').open);$('bom').open=true});window.addEventListener('afterprint',()=>{$('bom').open=$('bom').dataset.open==='true'});
+$('save').onclick=()=>{let a=document.createElement('a');a.href=URL.createObjectURL(new Blob([name+' '+rev+'\n'+pages.map((p,i)=>`${i+1} ${p.querySelector('h2').textContent}　${state.ok[i]?'通过':'待核'}\n${entries(p)}\n${state.notes[i]||''}`).join('\n')],{type:'text/plain'}));a.download=name+'-'+rev+'-记录.txt';a.click();setTimeout(()=>URL.revokeObjectURL(a.href),3000)};
+const popup=document.createElement('dialog');popup.id='am-pop';document.body.append(popup);popup.onclick=()=>popup.close();document.querySelectorAll('.am-item img,#am-bom img,.am-still img').forEach(img=>img.onclick=()=>{popup.replaceChildren(img.cloneNode());popup.showModal()});go(state.i);document.body.classList.add('am-active');$('bar').hidden=false;window.addEventListener('beforeprint',()=>{$('bom').dataset.open=String($('bom').open);$('bom').open=true});window.addEventListener('afterprint',()=>{$('bom').open=$('bom').dataset.open==='true'});
 })();

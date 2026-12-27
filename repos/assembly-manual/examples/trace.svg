@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 820 120">
+  <rect width="820" height="120" rx="9" fill="#eff5f7"/>
+  <g fill="#849ead"><rect x="373" y="12" width="66" height="86" rx="5"/><rect x="350" y="12" width="112" height="16" rx="5"/><rect x="350" y="82" width="112" height="16" rx="5"/></g>
+  <path d="M57 44C170 44 213 56 330 56H492C605 56 657 44 766 44" stroke="#175b76" stroke-width="9" fill="none"/>
+  <path d="M25 44h40M757 44h40" stroke="#173948" stroke-width="23"/>
+  <path d="M134 29v34M687 29v34" stroke="#91c9cc" stroke-width="53"/>
+  <rect x="495" y="37" width="55" height="34" fill="#ffdc80"/>
+  <g text-anchor="middle" fill="#103545" font-size="23" font-family="sans-serif" font-weight="bold"><text x="134" y="54">①</text><text x="687" y="54">②</text><text x="523" y="62">③</text><text x="101" y="104">一端原标</text><text x="262" y="104">余线放松</text><text x="536" y="104">新增标签</text><text x="710" y="104">另一端原标</text></g>
+</svg>

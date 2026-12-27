@@ -6,6 +6,9 @@ Notable changes to this personal skill collection. Releases use date-based tags
 
 ## Unreleased
 
+- Extended `assembly-manual` with optional offline Three.js scenes, reusable
+  components, cable routes, paired print views and per-position records.
+  Added independent reader and engineering reviews and a two-row rack example.
 - Updated `assembly-manual` with a finished assembly view, printable parts
   index, step prerequisites, recovery actions and paired alignment and seated
   views. The new `--check` command flags missing context and conversational copy.

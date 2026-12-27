@@ -156,12 +156,13 @@ def review(data):
     overview=data.get('overview',{})
     require(isinstance(overview,dict), 'overview 需填写成品总览')
     fields(overview, 'scope orientation start finish tools', '成品总览')
-    if not (overview.get('scene') or overview.get('figure')):
+    if not (overview.get('scene') or overview.get('figure') or overview.get('view')):
         flag('成品总览', '缺少整机装好状态图')
     if not data['steps']:
         flag('手册','没有工序')
     for ref, part in data['parts'].items():
         fields(part, 'name use', f'物料 {ref}')
+    record_ids=set()
     for i,s in enumerate(data['steps'],1):
         loc=f'第 {i} 步'
         fields(s, 'title why tools warning pass before recover caption', loc)
@@ -169,9 +170,17 @@ def review(data):
             flag(loc,'填写工序类型 fit / prepare / wire / check')
         if not isinstance(s.get('actions'),list) or not 2<=len(s['actions'])<=4:
             flag(loc, '每步安排 2–4 个动作')
-        if not s.get('scene') and not s.get('figure'):
+        if 'record' in s:
+            record=s['record']
+            rows,columns=record.get('rows'),record.get('columns')
+            for group in (rows,columns):
+                require(isinstance(group,list) and group and all(isinstance(x,str) and x.strip() for x in group),f'{loc} 核对表行列不能为空')
+                require(len(set(group))==len(group),f'{loc} 核对表行列重复')
+            require(not record_ids.intersection(rows),f'{loc} 核对点与先前工序重复，请注明组别或阶段')
+            record_ids.update(rows)
+        if not s.get('scene') and not s.get('figure') and not s.get('view'):
             flag(loc,'缺少工序图')
-        if s.get('type')=='fit':
+        if s.get('type')=='fit' and not s.get('view'):
             scene=s.get('scene',[])
             moving=[any(obj.get('offset',[])) for obj in scene]
             if not (any(moving) and not all(moving)):
@@ -181,6 +190,9 @@ def review(data):
             if not 0<int(ref)<i:
                 flag(loc, '起点不能依赖本步或后续步骤')
     require(not issues, '手册独立性检查未通过\n'+'\n'.join(issues))
+    if any(p.get('view') for p in [overview,*data['steps']]):
+        import studio
+        studio.validate(data)
 
 
 def mesh(obj):
@@ -302,11 +314,34 @@ def seated(scene):
     return [dict(piece, offset=[0,0,0]) for piece in scene]
 
 
+def view_image(page,index):
+    title=e(page.get('title','总装图'))
+    if page.get('view',{}).get('paired'):
+        left,right=('首件就位','逐件完成全组') if page['view'].get('sequential') else ('对位','就位')
+        return (f'<div class="am-pair"><div><b>01　{left}</b><img data-frame="{index}" alt="{title}{left}"></div>'
+                f'<div><b>02　{right}</b><img data-frame="{index}-end" alt="{title}{right}"></div></div>')
+    return f'<img data-frame="{index}" alt="{title}">'
+
+
+def record_table(record):
+    if not record:
+        return ''
+    headers=''.join(f'<th scope="col">{e(c)}</th>' for c in record['columns'])
+    body=[]
+    for row in record['rows']:
+        expected=f' data-expected="{e(row)}"' if record.get('matchRow') else ''
+        cells=''.join(f'<td><input type="text" aria-label="{e(row)} · {e(c)}"{expected} required></td>' for c in record['columns'])
+        body.append(f'<tr><th scope="row">{e(row)}</th>{cells}<td><input type="checkbox" aria-label="{e(row)} 核对通过"></td></tr>')
+    return f'<div class="am-scroll"><table class="am-record"><caption>{e(record.get("title","逐项记录"))}</caption><thead><tr><th>位置</th>{headers}<th>通过</th></tr></thead><tbody>{"".join(body)}</tbody></table></div>'
+
+
 def overview_page(data,base):
     o=data.get('overview')
     if not o:
         return ''
-    if o.get('figure'):
+    if o.get('view'):
+        visual=view_image(o,0)
+    elif o.get('figure'):
         visual=f'<img alt="装好状态" src="{image(base/o["figure"])}">'
     else:
         visual=diagram(seated(o['scene']),elevation=o.get('elevation',31))[0]
@@ -314,7 +349,7 @@ def overview_page(data,base):
     return f'''<section id="am-cover">
 <div class="am-head"><b>装配手册　{e(data['version'])}</b><span>总览　/　{len(data['steps'])} 步</span></div>
 <h1>{e(data['title'])}</h1><p>{e(o['scope'])}</p>
-<div class="am-still">{visual}</div><p class="am-caption">{e(o['orientation'])}</p>
+<div class="am-still">{visual}</div><div class="am-live"></div><p class="am-caption">{e(o['orientation'])}</p>
 <p><b>开工条件　</b>{e(o['start'])}</p><p><b>工具与防护　</b>{e(o['tools'])}</p>
 <p class="am-ok"><b>完成状态　</b>{e(o['finish'])}</p>
 <nav aria-label="工序目录">{path}</nav></section>'''
@@ -334,7 +369,9 @@ def _pages(data,base,rows):
             cards.append(f'<div class="am-item">{picture}<span><b>{e(ref)} · {e(p["name"])}</b>　{e(label)}<small>{e(p["use"])}</small></span></div>')
         elevation=s.get('elevation',31)
         visual,model=diagram(s['scene'],elevation=elevation) if s.get('scene') else ('',[])
-        if s.get('figure'):
+        if s.get('view'):
+            visual=view_image(s,i)
+        elif s.get('figure'):
             visual=f'<img alt="{e(s["title"])}" src="{image(base/s["figure"])}">'
         elif s.get('type')=='fit' and model:
             after=diagram(s['scene'],aligned=True,elevation=elevation)[0]
@@ -343,33 +380,50 @@ def _pages(data,base,rows):
         before=f'<p class="am-before"><b>起点　</b>{e(s["before"])}</p>' if s.get('before') else ''
         recover=f'<p class="am-fix"><b>未通过　</b>{e(s["recover"])}</p>' if s.get('recover') else ''
         limitation=f' · {e(s["figureReason"])}' if s.get('figureReason') else ''
+        detail=f'<img class="am-detail" src="{image(base/s["detail"])}" alt="{e(s["caption"])}">' if s.get('detail') else ''
         actions=''.join(f'<label><input type="checkbox"><span>{e(x)}</span></label>' for x in s['actions'])
         output.append(f'''<section class="am-page" id="am{i}">
 <div class="am-head"><b>{e(data['title'])} · {e(data['version'])}</b><span>{e(s.get('phase','装配'))}　{i:02} / {len(steps):02}</span></div>
 <h2>{e(s['title'])}</h2><p>{e(s['why'])}</p>{before}
 <div class="am-still">{visual}</div><div class="am-live" data-elevation="{e(elevation)}"></div>
-<p class="am-caption">{e(s.get('caption','分解示意 · 不按图量取加工尺寸'))}{limitation}</p>
+{detail}<p class="am-caption">{e(s.get('caption','分解示意 · 不按图量取加工尺寸'))}{limitation}</p>
 <div class="am-items">{''.join(cards)}</div><p>{e(s.get('other',''))}</p>
 <p><b>工具　</b>{e(s['tools'])}</p>
 <p class="am-stop"><b>操作前　</b>{e(s['warning'])}</p>
-<div class="am-do">{actions}</div><p class="am-ok"><b>验收　</b>{e(s['pass'])}</p>{recover}
+<div class="am-do">{actions}</div>{record_table(s.get('record'))}<p class="am-ok"><b>验收　</b>{e(s['pass'])}</p>{recover}
 <div class="am-paper">□ 已核对　实测 / 备注 _____________________________________</div>
 </section>''')
     return '<div id="am-book">'+''.join(output)+'</div>',models
 
 
-def build(data,base):
+def build(data,base,three=None,checking=False):
     totals,rows=check_materials(data)
     body,models=_pages(data,base,rows)
     title=e(data['title']+' · '+data['version'])
     js=(HERE/'manual.js').read_text(encoding='utf8')
     css=(HERE/'style.css').read_text(encoding='utf8')
-    payload=json.dumps([data['title'],data['version'],models],ensure_ascii=False).replace('<','\\u003c')
+    views=[p.get('view') for p in [data.get('overview',{}),*data['steps']]]
+    extra=''
+    if any(views) and not checking:
+        import studio
+        review(data)
+        require(three,'含详细三维视图，请用 --three 指定已审核的本地 three 包目录并用 capture.cjs 定稿')
+        extra='<p id="am-proof">预览稿，须先生成静态图。</p>'+studio.scripts(three)
     links={ref:[] for ref in totals}
     for i,row in enumerate(rows,1):
         for ref,label in row:
             links[ref].append(f'<a href="#am{i}">第 {i} 步 · {e(label)}</a>')
-    bom=''.join(f'<p><b>{e(ref)}　{e(item["name"])}</b>　{e(totals[ref][0])} {e(totals[ref][1])}　{e(item["use"])} '+''.join(links[ref])+'</p>' for ref,item in data['parts'].items())
+    groups={}
+    for ref,item in data['parts'].items():
+        picture=f'<img alt="{e(item["name"])}" src="{image(base/item["photo"])}">' if item.get('photo') else ''
+        if item.get('illustration') and not picture:
+            refname=item['illustration']
+            require(refname in data.get('components',{}) and any(views),f'{ref} 识别图需要详细视图和有效的组件名')
+            picture=view_image({'title':item['name']+'示意'},len(views))
+            views.append({'objects':[{'use':refname}],'camera':[22,35],'thumb':True})
+        groups.setdefault(item.get('group',''),[]).append(f'<p>{picture}<b>{e(ref)}　{e(item["name"])}</b>　{e(totals[ref][0])} {e(totals[ref][1])}　{e(item["use"])} '+''.join(links[ref])+'</p>')
+    bom=''.join((f'<h3>{e(group)}</h3>' if group else '')+''.join(items) for group,items in groups.items())
+    payload=json.dumps([data['title'],data['version'],models,views,data.get('components',{})],ensure_ascii=False,default=float,allow_nan=False).replace('<','\\u003c')
     overview=overview_page(data,base)
     if len(totals)<=5 and len(data['steps'])<=5:
         overview=overview.replace('id="am-cover"','id="am-cover" class="am-short"',1)
@@ -377,11 +431,12 @@ def build(data,base):
 <body class="am-app"><div id="am-bar" hidden><button id="am-prev">上一步</button><select id="am-menu" aria-label="步骤"></select><button id="am-next">下一步</button></div>
 {overview}<details id="am-bom" open><summary>单台清单 · 总量与去向</summary>{bom}</details>
 {body}<div id="am-bottom" hidden><label>实测和备注<textarea id="am-note"></textarea></label><button id="am-confirm">通过检查并继续</button><span id="am-progress"></span><p id="am-status"></p><button id="am-save">导出记录</button> <button onclick="window.print()">打印整本</button></div>
-<script>const manualData={payload};\n{js}</script></body></html>'''
+{extra}<script>const manualData={payload};\n{js}</script></body></html>'''
 
 if __name__=='__main__':
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--check',action='store_true',help='仅校验工序与素材')
+    parser.add_argument('--three',type=Path,help='详细视图使用的本地 three 包目录')
     parser.add_argument('src',type=Path)
     parser.add_argument('dst',type=Path,nargs='?')
     args=parser.parse_args()
@@ -394,7 +449,7 @@ if __name__=='__main__':
             review(data)
         else:
             print('旧格式预览，未通过独立性审查。交付前请补齐 overview 并运行 --check。',file=sys.stderr)
-        result=build(data,src.parent)
+        result=build(data,src.parent,args.three,args.check)
         if not args.check:
             require(dst.suffix.lower()=='.html','输出需为 .html')
             with dst.open('x',encoding='utf8') as out:
